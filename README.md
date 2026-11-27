@@ -18,6 +18,12 @@ Set `HOST=127.0.0.1` to restrict access to the host, or set `PORT` to use a diff
 HOST=127.0.0.1 PORT=7861 python3 studio.py
 ```
 
+## Model runners
+
+The studio launches its local sd.cpp and Qwen Bash runners from `scripts/sd.sh` and `scripts/qwen.sh`. mflux models use their installed `mflux-*` command-line tools from `PATH`; if a required runner or command is missing, that model is disabled in the model selector.
+
+Missing model weights do not disable a model. They are stored outside this repository under `~/local-img/models/` and downloaded by the corresponding runner when needed.
+
 Mark sensitive images **NSFW** from the image viewer. The gallery defaults to blurred previews and also offers hide and NSFW-only modes. **Unlock NSFW…** reveals marked images; **Lock NSFW** returns to the blurred view. If `NSFW_PASSWORD` is configured, unlocking prompts for it. If it is unset, unlocking does not ask for a password.
 
 Blur, hide, and NSFW-only preferences persist in that browser; the reveal state never persists across page reloads. Blurred previews are strongly downsampled and blurred server-side, with a versioned cache so updated blur settings take effect for existing images.

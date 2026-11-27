@@ -58,9 +58,9 @@ MFLUX_ARGS = os.environ.get(
 MODELS = [
     {
         "id": "flux3",
-        "label": "FLUX-3 Klein  (sd.py)",
+        "label": "FLUX-3 Klein  (scripts/sd.sh)",
         "kind": "script",
-        "script": ["sd.py"],
+        "script": ["scripts/sd.sh"],
         "env": {"MODEL": "klein"},
         "defaults": {"w": 768, "h": 768, "steps": 8},
         "description": "FLUX 3 Image Klein served through sd.cpp using local GGUF weights and a Qwen3-VL text encoder.",
@@ -72,9 +72,9 @@ MODELS = [
     },
     {
         "id": "qwen",
-        "label": "Qwen-Image 2.1 Uncensored  (qwen.py)",
+        "label": "Qwen-Image 2.1 Uncensored  (scripts/qwen.sh)",
         "kind": "script",
-        "script": ["qwen.py"],
+        "script": ["scripts/qwen.sh"],
         "env": {},
         "defaults": {"w": 768, "h": 768, "steps": 20, "cfg": 4.0},
         "description": "Qwen-Image 2.1 local quantized build for text-to-image and image editing, paired with an uncensored Qwen-Image 2.1 Turbo text encoder.",
@@ -1799,7 +1799,7 @@ function restoreFormState(){
   let state;
   try{state=JSON.parse(localStorage.getItem(FORM_STATE_KEY)||'null');}catch{return;}
   if(!state||typeof state!=='object')return;
-  if(state.model&&models.some(model=>model.id===state.model)){
+  if(state.model&&models.some(model=>model.id===state.model&&model.available)){
     $('model').value=state.model;
     applyModel();
   }
@@ -1944,7 +1944,14 @@ $('advanced-toggle').addEventListener('click',()=>{
 async function loadModels(){
   models=await api('/api/models');
   const sel=$('model'); sel.innerHTML='';
-  for(const m of models){const o=document.createElement('option');o.value=m.id;o.textContent=m.label+' · '+(m.storage_bytes?formatBytes(m.storage_bytes):'not downloaded')+(m.available?'':'  (not found)');sel.appendChild(o);}
+  for(const m of models){
+    const o=document.createElement('option');
+    o.value=m.id;
+    o.disabled=!m.available;
+    o.title=m.available?'':(m.hint||'Required generation command or script not found');
+    o.textContent=m.label+' · '+(m.storage_bytes?formatBytes(m.storage_bytes):'not downloaded')+(m.available?'':'  (not found)');
+    sel.appendChild(o);
+  }
   const first=models.find(m=>m.available); if(first) sel.value=first.id;
   applyModel();
   restoreFormState();
@@ -2919,6 +2926,9 @@ function renderGalleryCards(){
         const cards=Array.from(g.querySelectorAll('.card'));
         const next=cards[cards.indexOf(c)+(event.key==='ArrowRight'?1:-1)];
         if(next){event.preventDefault();next.focus();}
+      }else if(event.key==='ArrowUp'||event.key==='ArrowDown'){
+        const next=galleryCardInDirection(c,event.key==='ArrowUp'?'up':'down');
+        if(next){event.preventDefault();next.focus();}
       }
     });
     c.append(img,favorite,select,cap,remove);
@@ -2934,6 +2944,24 @@ function renderGalleryCards(){
     g.appendChild(c);
   }
   syncLightboxToHash();
+}
+function galleryCardInDirection(current,direction){
+  const origin=current.getBoundingClientRect();
+  const originX=(origin.left+origin.right)/2;
+  let best=null,bestVertical=Infinity,bestHorizontal=Infinity;
+  for(const candidate of $('gallery').querySelectorAll('.card')){
+    if(candidate===current)continue;
+    const rect=candidate.getBoundingClientRect();
+    const isAbove=rect.bottom<=origin.top+1;
+    const isBelow=rect.top>=origin.bottom-1;
+    if((direction==='up'&&!isAbove)||(direction==='down'&&!isBelow))continue;
+    const vertical=direction==='up'?origin.top-rect.bottom:rect.top-origin.bottom;
+    const horizontal=Math.abs((rect.left+rect.right)/2-originX);
+    if(vertical<bestVertical||(vertical===bestVertical&&horizontal<bestHorizontal)){
+      best=candidate;bestVertical=vertical;bestHorizontal=horizontal;
+    }
+  }
+  return best;
 }
 async function loadGallery(){
   galleryItems=await api('/api/gallery');

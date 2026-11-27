@@ -4,7 +4,7 @@
 
 This repository contains image-generation scripts and a lightweight Python web studio. The goal is to grow it into a practical, extensible studio for local AI image creation: bringing models, generation and editing workflows, and useful creative tools together in one interface.
 
-The studio currently supports FLUX-3 Klein and Qwen through `sd.py` and `qwen.py`, and mflux FLUX.1 Schnell/FLUX.2 generation and editing. It includes reference-image editing, live progress and logs, prompt history, shareable gallery links, favorites, tags, collections, search and filters, variant grouping/comparison, cached thumbnails, safe bulk cleanup, and model-storage management.
+The studio currently supports FLUX-3 Klein and Qwen through the Bash runners in `scripts/`, and mflux FLUX.1 Schnell plus FLUX.2/FLUX.3 generation and editing. It includes reference-image editing, live progress and logs, prompt history, shareable gallery links, favorites, tags, collections, search and filters, variant grouping/comparison, cached thumbnails, safe bulk cleanup, and model-storage management.
 
 ## Running the studio
 
@@ -22,7 +22,7 @@ At startup, the terminal QR uses an explicit `HOST` if configured; with the wild
 
 Model files are stored outside this repository under `~/local-img/models/`:
 
-- `klein/` and `qwen-uc/` contain the GGUF/safetensors files used by `sd.py` and `qwen.py`.
+- `klein/` and `qwen-uc/` contain the GGUF/safetensors files used by `scripts/sd.sh` and `scripts/qwen.sh`.
 - `hf/hub/` is the Hugging Face Hub cache used by mflux.
 - `mflux-cache/` is mflux's auxiliary cache.
 
@@ -32,7 +32,12 @@ Generated images, their JSON metadata, cached gallery thumbnails, and temporary 
 
 ## Seed behavior
 
-An explicit seed is passed through for repeatable runs. A blank seed requests randomness: `sd.py` and `qwen.py` pass `--seed -1` because sd.cpp otherwise defaults to the fixed seed `42`; mflux leaves `--seed` unspecified and uses its time-based random default. Studio-launched sd.cpp jobs clear any inherited `SEED` environment value when the field is blank.
+An explicit seed is passed through for repeatable runs. A blank seed requests randomness: the sd.cpp runners pass `--seed -1` because sd.cpp otherwise defaults to the fixed seed `42`; mflux leaves `--seed` unspecified and uses its time-based random default. Studio-launched sd.cpp jobs clear any inherited `SEED` environment value when the field is blank.
+
+## Agent commit policy
+
+- Every commit created by an agent must have a subject beginning with `AGENT: `.
+- Every agent-created commit must update the root `VERSION` file using Semantic Versioning. Increment the patch component for routine fixes and small changes; increment the minor component for substantial backward-compatible features or refactors.
 
 ## Environment variables
 
