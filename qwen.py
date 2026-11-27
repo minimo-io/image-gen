@@ -142,7 +142,7 @@ mkdir -p "$(dirname "$OUTFILE")"
 EXTRA=()
 [ "$OFFLOAD" = "1" ] && EXTRA+=(--offload-to-cpu)
 [ -n "$NEG" ] && EXTRA+=(-n "$NEG")
-[ -n "${SEED:-}" ] && EXTRA+=(--seed "$SEED")
+if [ -n "${SEED:-}" ]; then EXTRA+=(--seed "$SEED"); else EXTRA+=(--seed -1); fi
 [ -n "${LORA_DIR:-}" ] && EXTRA+=(--lora-model-dir "$LORA_DIR")
 if [ -n "${IMAGES:-}" ]; then
   EXTRA+=(--llm_vision "$MODELS/$VISION_FILE")

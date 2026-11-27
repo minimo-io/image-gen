@@ -8,9 +8,35 @@ wheels/
 
 # Virtual environments
 .venv
+venv/
 
 # macOS
 .DS_Store
+
+# Local secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Model weights, local model folders, and caches
+models/
+local-img/
+hf/
+mflux-cache/
+*.gguf
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.bin
+.cache/
+
+# Runtime logs and temporary files
+*.log
+*.tmp
 
 # Generated images, metadata, and temporary edit inputs (keep the directory)
 outputs/*
