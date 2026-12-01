@@ -2,9 +2,11 @@
 
 ## Project and goal
 
-This repository contains image-generation scripts and a lightweight Python web studio. The goal is to grow it into a practical, extensible studio for local AI image creation: bringing models, generation and editing workflows, and useful creative tools together in one interface.
+This repository is the open-source foundation for a practical, extensible AI image-generation studio. It is designed to run locally so individuals and organizations can retain control of their tools, models, and infrastructure, and is also intended to be offered as a hosted service through a future AI lab. The service will provide a web interface and, over time, API and MCP access for developers and AI agents. Both deployment options share the same goal: bringing models, image generation and editing, and useful creative workflows together in one studio.
 
-The studio currently supports FLUX-3 Klein and Qwen through the Bash runners in `scripts/`, and mflux FLUX.1 Schnell plus FLUX.2/FLUX.3 generation and editing. It includes reference-image editing, live progress and logs, prompt history, shareable gallery links, favorites, tags, collections, search and filters, variant grouping/comparison, cached thumbnails, safe bulk cleanup, and model-storage management.
+For interface changes, follow the design and interaction principles in `DESIGN.md`.
+
+The studio currently supports FLUX-3 Klein, experimental FLUX.1-dev Abliterated, and Qwen through the Bash runners in `scripts/`, plus mflux FLUX.2/FLUX.3 generation and editing. It includes reference-image editing, live progress and logs, prompt history, shareable gallery links, favorites, tags, collections, search and filters, variant grouping/comparison, cached thumbnails, safe bulk cleanup, and model-storage management.
 
 ## Running the studio
 
@@ -20,15 +22,17 @@ At startup, the terminal QR uses an explicit `HOST` if configured; with the wild
 
 ## Model storage
 
-Model files are stored outside this repository under `~/local-img/models/`:
+Model files and model caches are stored in the Git-ignored `models/` directory at the repository root:
 
-- `klein/` and `qwen-uc/` contain the GGUF/safetensors files used by `scripts/sd.sh` and `scripts/qwen.sh`.
+- `klein/`, `flux1/`, and `qwen-uc/` contain the GGUF/safetensors files used by `scripts/sd.sh` and `scripts/qwen.sh`.
 - `hf/hub/` is the Hugging Face Hub cache used by mflux.
 - `mflux-cache/` is mflux's auxiliary cache.
 
-The studio sets `HF_HOME` and `HF_HUB_CACHE` only for mflux jobs, so other applications keep using their normal Hugging Face cache. The **Models & disk** panel shows model/cache sizes and lets you remove caches; a removed model is downloaded again the next time it is used.
+Set `MODEL_HOME` to use a different shared model directory. `LOCAL_IMG_HOME` controls the sd.cpp checkout and Python environment; if explicitly set, it also preserves the legacy model location at `$LOCAL_IMG_HOME/models` unless `MODEL_HOME` is set. The studio sets `HF_HOME` and `HF_HUB_CACHE` only for mflux jobs, so other applications keep using their normal Hugging Face cache. The **Models & disk** panel shows model/cache sizes and lets you remove caches; a removed model is downloaded again the next time it is used.
 
-Generated images, their JSON metadata, cached gallery thumbnails, and temporary edit inputs go in `outputs/`. They are ignored by Git; only `outputs/.gitkeep` is tracked to retain the folder. Favorite, tag, and collection metadata is saved in each image's JSON sidecar and is shared by clients connected to the same studio.
+Generated images, preserved uploaded edit references, cached gallery thumbnails, and temporary edit inputs go in `outputs/`. They are ignored by Git; only `outputs/.gitkeep` is tracked to retain the folder. Backend metadata is stored in the Git-ignored `data/studio.sqlite3` SQLite database. A local owner is seeded automatically; authentication and multiple interactive users are not enabled yet. Existing JSON sidecars are imported and retained, with migration copies in `data/legacy-backup/`.
+
+Prompt ideas are stored in SQLite on the studio host and shared by all clients connected to that studio. The original Git-ignored root `prompt-vault.json` is retained as a migration archive. The browser-local recent-prompt history remains separate.
 
 ## Seed behavior
 

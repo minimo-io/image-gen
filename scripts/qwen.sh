@@ -19,8 +19,19 @@ PROMPT="$1"
 OUTFILE="$2"
 shift 2
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+# LOCAL_IMG_HOME remains the location for the sd.cpp checkout and Python venv.
 BASE="${LOCAL_IMG_HOME:-$HOME/local-img}"
-MODELS="$BASE/models/qwen-uc"
+if [ -n "${MODEL_HOME:-}" ]; then
+  MODEL_ROOT="$MODEL_HOME"
+elif [ -n "${LOCAL_IMG_HOME:-}" ]; then
+  # Backwards compatibility: LOCAL_IMG_HOME historically contained a models/ folder.
+  MODEL_ROOT="$LOCAL_IMG_HOME/models"
+else
+  MODEL_ROOT="$REPO_ROOT/models"
+fi
+MODELS="$MODEL_ROOT/qwen-uc"
 SD_DIR="$BASE/stable-diffusion.cpp"
 VENV="$BASE/venv"
 
