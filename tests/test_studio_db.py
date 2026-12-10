@@ -233,7 +233,7 @@ class StudioStoreTests(unittest.TestCase):
         self.store.initialize()
         self.assertEqual(self.store.source_assets()[0]["use_count"], 1)
         with self.store.connection() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 7)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
 
         (self.outputs / "second.png").write_bytes(b"generated again")
         upload = self.outputs / "second-input.jpg"
@@ -330,6 +330,46 @@ class StudioStoreTests(unittest.TestCase):
         self.assertEqual(local["smtp_password"], "secret-password")
         self.assertEqual(local["telegram_chat_id"], "5678")
         self.assertEqual(self.store.notification_settings("another")["telegram_bot_token"], "")
+
+    def test_generation_queue_round_trip(self):
+        self.store.initialize()
+        config = {
+            "model": "qwen", "backend": "local", "width": 768, "height": 768,
+            "steps": 20, "cfg": 4.0, "extra": "", "edit_mode": False,
+            "reference_count": 0, "reference_bytes": 0,
+        }
+        payload = {"snapshot": {"model": "qwen", "prompt": "queued prompt"},
+                   "meta": {"model": "qwen", "w": 768, "h": 768}}
+        self.assertEqual(
+            self.store.enqueue_generation_run(config, "local", payload, "run-1"), 1)
+        self.assertEqual(
+            self.store.enqueue_generation_run(config, "local", payload, "run-2"), 2)
+        queued = self.store.queued_runs("local")
+        self.assertEqual([item["run_id"] for item in queued], ["run-1", "run-2"])
+        self.assertEqual(queued[0]["payload"]["snapshot"]["prompt"], "queued prompt")
+        self.assertEqual(self.store.next_queued_run()["run_id"], "run-1")
+        self.assertTrue(self.store.mark_generation_running("run-1"))
+        self.assertFalse(self.store.mark_generation_running("run-1"))
+        self.assertEqual(self.store.next_queued_run()["run_id"], "run-2")
+        cancelled = self.store.cancel_queued_run("run-2", "local")
+        self.assertEqual(cancelled["snapshot"]["model"], "qwen")
+        self.assertIsNone(self.store.cancel_queued_run("run-2", "local"))
+        self.store.enqueue_generation_run(config, "local", payload, "run-3")
+        self.store.enqueue_generation_run(config, "local", payload, "run-4")
+        self.assertFalse(self.store.reorder_queued_runs("local", ["run-3"]))
+        self.assertTrue(self.store.reorder_queued_runs("local", ["run-4", "run-3"]))
+        self.assertEqual(
+            [item["run_id"] for item in self.store.queued_runs("local")],
+            ["run-4", "run-3"],
+        )
+
+    def test_hidden_models_round_trip(self):
+        self.store.initialize()
+        self.assertEqual(self.store.hidden_model_ids("local"), [])
+        self.assertEqual(self.store.set_model_visible("local", "qwen", False), ["qwen"])
+        self.assertEqual(self.store.set_model_visible("local", "qwen", False), ["qwen"])
+        self.assertEqual(self.store.set_model_visible("local", "flux3", False), ["flux3", "qwen"])
+        self.assertEqual(self.store.set_model_visible("local", "qwen", True), ["flux3"])
 
 
 if __name__ == "__main__":

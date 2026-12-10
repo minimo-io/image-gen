@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 9
 LOCAL_USER_ID = "local"
 
 
@@ -149,6 +149,14 @@ class StudioStore:
                        FROM images WHERE favorite=1"""
                 )
                 conn.execute("PRAGMA user_version = 7")
+                version = 7
+            if version < 8:
+                self._create_hidden_models_schema(conn)
+                conn.execute("PRAGMA user_version = 8")
+                version = 8
+            if version < 9:
+                self._migrate_generation_queue_schema(conn)
+                conn.execute("PRAGMA user_version = 9")
             conn.execute(
                 """UPDATE generation_runs SET status='interrupted',ended_at=?
                    WHERE status='running'""",
@@ -327,7 +335,9 @@ class StudioStore:
                 ended_at REAL,
                 duration_seconds REAL,
                 status TEXT NOT NULL CHECK
-                    (status IN ('running','succeeded','failed','cancelled','interrupted'))
+                    (status IN ('queued','running','succeeded','failed','cancelled','interrupted')),
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                queue_position INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX generation_runs_estimate
                 ON generation_runs(user_id,model,backend,edit_mode,status);
@@ -346,6 +356,12 @@ class StudioStore:
                 email_from TEXT NOT NULL DEFAULT '',
                 email_to TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE hidden_models (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                model_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY(user_id,model_id)
             );
             """
         )
@@ -396,11 +412,57 @@ class StudioStore:
                 ended_at REAL,
                 duration_seconds REAL,
                 status TEXT NOT NULL CHECK
-                    (status IN ('running','succeeded','failed','cancelled','interrupted'))
+                    (status IN ('queued','running','succeeded','failed','cancelled','interrupted')),
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                queue_position INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS generation_runs_estimate
                 ON generation_runs(user_id,model,backend,edit_mode,status);
             """
+        )
+
+    @staticmethod
+    def _migrate_generation_queue_schema(conn: sqlite3.Connection) -> None:
+        columns = (
+            "id,user_id,output_filename,model,backend,width,height,steps,cfg,extra,"
+            "edit_mode,reference_count,reference_bytes,started_at,ended_at,"
+            "duration_seconds,status"
+        )
+        conn.executescript(
+            """
+            CREATE TABLE generation_runs_queue_new (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id),
+                output_filename TEXT UNIQUE,
+                model TEXT NOT NULL,
+                backend TEXT NOT NULL DEFAULT 'local',
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                steps INTEGER NOT NULL,
+                cfg REAL,
+                extra TEXT NOT NULL DEFAULT '',
+                edit_mode INTEGER NOT NULL DEFAULT 0 CHECK (edit_mode IN (0, 1)),
+                reference_count INTEGER NOT NULL DEFAULT 0,
+                reference_bytes INTEGER NOT NULL DEFAULT 0,
+                started_at REAL NOT NULL,
+                ended_at REAL,
+                duration_seconds REAL,
+                status TEXT NOT NULL CHECK
+                    (status IN ('queued','running','succeeded','failed','cancelled','interrupted')),
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                queue_position INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO generation_runs_queue_new (%s,payload_json,queue_position) "
+            "SELECT %s,'{}',0 FROM generation_runs" % (columns, columns)
+        )
+        conn.execute("DROP TABLE generation_runs")
+        conn.execute("ALTER TABLE generation_runs_queue_new RENAME TO generation_runs")
+        conn.execute(
+            "CREATE INDEX generation_runs_estimate "
+            "ON generation_runs(user_id,model,backend,edit_mode,status)"
         )
 
     @staticmethod
@@ -422,6 +484,19 @@ class StudioStore:
                 email_from TEXT NOT NULL DEFAULT '',
                 email_to TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL
+            );
+            """
+        )
+
+    @staticmethod
+    def _create_hidden_models_schema(conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS hidden_models (
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                model_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY(user_id,model_id)
             );
             """
         )
@@ -1218,12 +1293,240 @@ class StudioStore:
         if status not in {"succeeded", "failed", "cancelled"}:
             status = "failed"
         with self.connection() as conn:
+            if status == "failed":
+                # Keep the payload and reference files so a failed generation
+                # stays in the queue list and can be retried. Succeeded and
+                # user-cancelled generations leave the list.
+                conn.execute(
+                    """UPDATE generation_runs SET status=?,ended_at=?,duration_seconds=?,
+                       output_filename=?,queue_position=0 WHERE id=?""",
+                    (status, time.time(), max(0.0, float(duration_seconds)),
+                     output_filename, run_id),
+                )
+            else:
+                conn.execute(
+                    """UPDATE generation_runs SET status=?,ended_at=?,duration_seconds=?,
+                       output_filename=?,payload_json='{}',queue_position=0 WHERE id=?""",
+                    (status, time.time(), max(0.0, float(duration_seconds)),
+                     output_filename, run_id),
+                )
+
+    def enqueue_generation_run(
+        self, config: dict[str, Any], user_id: str, payload: dict[str, Any], run_id: str
+    ) -> int:
+        with self.connection() as conn:
             conn.execute(
-                """UPDATE generation_runs SET status=?,ended_at=?,duration_seconds=?,
-                   output_filename=? WHERE id=?""",
-                (status, time.time(), max(0.0, float(duration_seconds)),
-                 output_filename, run_id),
+                """INSERT INTO generation_runs
+                   (id,user_id,model,backend,width,height,steps,cfg,extra,edit_mode,
+                    reference_count,reference_bytes,started_at,status,payload_json,
+                    queue_position)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',?,
+                    (SELECT COALESCE(MAX(queue_position),0)+1 FROM generation_runs
+                     WHERE status='queued'))""",
+                (
+                    run_id, user_id, config["model"], config.get("backend", "local"),
+                    config["width"], config["height"], config["steps"], config.get("cfg"),
+                    config.get("extra", ""), int(bool(config.get("edit_mode"))),
+                    config.get("reference_count", 0), config.get("reference_bytes", 0),
+                    time.time(), _dump(payload),
+                ),
             )
+            row = conn.execute(
+                "SELECT queue_position FROM generation_runs WHERE id=?", (run_id,)
+            ).fetchone()
+        return int(row["queue_position"])
+
+    def queued_runs(self, user_id: str = LOCAL_USER_ID) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                """SELECT id,payload_json FROM generation_runs
+                   WHERE user_id=? AND status='queued'
+                   ORDER BY queue_position ASC,started_at ASC""",
+                (user_id,),
+            ).fetchall()
+        queued = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            queued.append({"run_id": row["id"], "payload": payload})
+        return queued
+
+    def next_queued_run(self) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                """SELECT id,payload_json FROM generation_runs
+                   WHERE status='queued'
+                   ORDER BY queue_position ASC,started_at ASC LIMIT 1"""
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        return {"run_id": row["id"], "payload": payload}
+
+    def mark_generation_running(self, run_id: str) -> bool:
+        with self.connection() as conn:
+            cursor = conn.execute(
+                """UPDATE generation_runs SET status='running',started_at=?,
+                   queue_position=0 WHERE id=? AND status='queued'""",
+                (time.time(), run_id),
+            )
+            updated = cursor.rowcount == 1
+        return updated
+
+    def cancel_queued_run(self, run_id: str, user_id: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM generation_runs "
+                "WHERE id=? AND user_id=? AND status='queued'",
+                (run_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """UPDATE generation_runs SET status='cancelled',ended_at=?,
+                   duration_seconds=0,queue_position=0
+                   WHERE id=? AND status='queued'""",
+                (time.time(), run_id),
+            )
+            try:
+                return json.loads(row["payload_json"] or "{}")
+            except (TypeError, ValueError):
+                return {}
+
+    def reorder_queued_runs(self, user_id: str, run_ids: list[str]) -> bool:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT id FROM generation_runs WHERE user_id=? AND status='queued'",
+                (user_id,),
+            ).fetchall()
+            current = [row["id"] for row in rows]
+            if len(run_ids) != len(current) or set(run_ids) != set(current):
+                return False
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for position, run_id in enumerate(run_ids, start=1):
+                    conn.execute(
+                        "UPDATE generation_runs SET queue_position=? WHERE id=?",
+                        (position, run_id),
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        return True
+
+    def queue_items(self, user_id: str = LOCAL_USER_ID) -> list[dict[str, Any]]:
+        """Queued items first (in queue order), then retained failed/cancelled ones."""
+        with self.connection() as conn:
+            rows = conn.execute(
+                """SELECT id,status,payload_json FROM generation_runs
+                   WHERE user_id=? AND status IN ('queued','failed','cancelled')
+                   AND payload_json<>'{}'
+                   ORDER BY CASE WHEN status='queued' THEN 0 ELSE 1 END,
+                            queue_position ASC,started_at ASC,ended_at ASC""",
+                (user_id,),
+            ).fetchall()
+        items = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            items.append({"run_id": row["id"], "state": row["status"], "payload": payload})
+        return items
+
+    def generation_run_record(
+        self, run_id: str, user_id: str
+    ) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT status,payload_json,output_filename,model,width,height,"
+                "ended_at,duration_seconds FROM generation_runs WHERE id=? AND user_id=?",
+                (run_id, user_id),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        return {
+            "state": row["status"], "payload": payload,
+            "output_filename": row["output_filename"], "model": row["model"],
+            "w": row["width"], "h": row["height"],
+            "ended_at": row["ended_at"], "duration_seconds": row["duration_seconds"],
+        }
+
+    def retry_generation_run(self, run_id: str, user_id: str) -> bool:
+        with self.connection() as conn:
+            cursor = conn.execute(
+                """UPDATE generation_runs
+                   SET status='queued',
+                       queue_position=(SELECT COALESCE(MAX(queue_position),0)+1
+                                       FROM generation_runs WHERE status='queued'),
+                       started_at=?,ended_at=NULL,duration_seconds=NULL,
+                       output_filename=NULL
+                   WHERE id=? AND user_id=? AND status IN ('failed','cancelled')""",
+                (time.time(), run_id, user_id),
+            )
+            updated = cursor.rowcount == 1
+        return updated
+
+    def dismiss_retained_run(
+        self, run_id: str, user_id: str
+    ) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM generation_runs "
+                "WHERE id=? AND user_id=? AND status IN ('failed','cancelled')",
+                (run_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "DELETE FROM generation_runs WHERE id=? AND user_id=? "
+                "AND status IN ('failed','cancelled')",
+                (run_id, user_id),
+            )
+            try:
+                return json.loads(row["payload_json"] or "{}")
+            except (TypeError, ValueError):
+                return {}
+
+    def failed_generations(
+        self, user_id: str = LOCAL_USER_ID, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                """SELECT id,model,width,height,steps,ended_at,duration_seconds,payload_json
+                   FROM generation_runs
+                   WHERE user_id=? AND status='failed'
+                   ORDER BY ended_at DESC,started_at DESC LIMIT ?""",
+                (user_id, max(1, min(100, int(limit)))),
+            ).fetchall()
+        failed = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except (TypeError, ValueError):
+                payload = {}
+            snapshot = payload.get("snapshot") or {}
+            meta = payload.get("meta") or {}
+            failed.append({
+                "run_id": row["id"], "model": row["model"],
+                "w": row["width"], "h": row["height"], "steps": row["steps"],
+                "ended_at": row["ended_at"],
+                "duration_seconds": row["duration_seconds"],
+                "has_payload": bool(payload.get("cmd")),
+                "snapshot": snapshot,
+                "source_images": meta.get("source_images") or [],
+            })
+        return failed
 
     def model_usage_statistics(self) -> dict[str, dict[str, Any]]:
         """Aggregate usage across every user recorded in this shared database."""
@@ -1360,3 +1663,28 @@ class StudioStore:
                 ),
             )
         return self.notification_settings(user_id)
+
+    def hidden_model_ids(self, user_id: str = LOCAL_USER_ID) -> list[str]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT model_id FROM hidden_models WHERE user_id=? ORDER BY model_id",
+                (user_id,),
+            ).fetchall()
+        return [row["model_id"] for row in rows]
+
+    def set_model_visible(
+        self, user_id: str, model_id: str, visible: bool
+    ) -> list[str]:
+        with self.connection() as conn:
+            if visible:
+                conn.execute(
+                    "DELETE FROM hidden_models WHERE user_id=? AND model_id=?",
+                    (user_id, model_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT OR IGNORE INTO hidden_models (user_id,model_id,created_at)"
+                    " VALUES(?,?,?)",
+                    (user_id, model_id, _now()),
+                )
+        return self.hidden_model_ids(user_id)

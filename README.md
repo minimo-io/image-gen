@@ -36,7 +36,11 @@ Mark sensitive images **NSFW** from the image viewer. The gallery defaults to bl
 
 Blur, hide, and NSFW-only preferences persist in that browser; the reveal state never persists across page reloads. Blurred previews are strongly downsampled and blurred server-side, with a versioned cache so updated blur settings take effect for existing images.
 
-The **Notifications** tab in Configuration can send generation-complete, failed, and cancelled alerts through Telegram, SMTP email, or both. Configure each channel and use its test button before enabling it. Credentials are stored in the studio's local SQLite database and are not returned to the browser; notification settings and generation history are associated with the local user record, ready for future sign-in support.
+The **Models & disk** tab in Configuration lets you choose which models are shown in the generation form; the eye-off button in the model picker hides a model from there too. Visibility choices are saved on the studio, apply to every connected client, and hidden models stay available in storage management and the model catalog. All models are shown by default, including newly added ones.
+
+Generations run one at a time from a persistent queue: submitting a generation while another is running adds it to the queue (saved in SQLite, so it survives studio restarts) instead of being rejected, the form clears for the next prompt, and queued items run automatically in order. The queue list in the generation modal shows waiting items with move-earlier/later and cancel controls; cancelling a waiting generation removes it from the list and cancelling the active generation moves on to the next item, and every completion, failure, and cancellation notifies as before. A generation that fails on its own (for example out of memory) stays in the list with its parameters and reference images intact so it can be retried as-is, retried with lower memory load (smaller size, offload on when supported), loaded back into the form for editing from Failed generations, or dismissed; successful and user-cancelled generations leave the list. Up to 20 generations may wait in the queue.
+
+The **Notifications** tab in Configuration can send generation-complete, failed, and cancelled alerts through Telegram, SMTP email, or both. Configure each channel and use its test button before enabling it. A completed-generation Telegram alert includes the generated image as a photo with the generation summary as its caption (images over Telegram's 10 MB photo limit, or a failed photo upload, fall back to the plain text message); test messages and failure/cancellation alerts remain text-only. Credentials are stored in the studio's local SQLite database and are not returned to the browser; notification settings and generation history are associated with the local user record, ready for future sign-in support.
 
 ```sh
 NSFW_PASSWORD='choose-a-strong-password' python3 studio.py
@@ -56,6 +60,6 @@ The image viewer shows the references used for a result with **Asset** or **Gall
 
 The viewer's download icon records an authorized download request in SQLite. Counts are shared across studio clients and start at zero for existing images; viewing an image does not increment the count. A request may be counted even if the browser subsequently cancels saving the file.
 
-On mobile, gallery filters and bulk tools are collapsed under **Gallery filters & tools**; on larger screens they start expanded.
+Gallery filters and bulk tools are collapsed by default under **Gallery filters & tools** on all screen sizes; click the header to expand them.
 
 Gallery cards request lazy-loaded 320-pixel JPEG thumbnails. On macOS, the studio creates and caches these with `sips` under `outputs/.thumbnails/`; if thumbnail generation is unavailable, it serves the original image instead. Bulk deletion protects favorites unless **Include favorites** is explicitly selected.

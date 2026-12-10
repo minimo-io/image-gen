@@ -34,6 +34,7 @@ import sys
 import threading
 import tempfile
 import time
+import uuid
 import webbrowser
 from email.message import EmailMessage
 from http.cookies import SimpleCookie
@@ -676,6 +677,8 @@ def save_user_notification_settings(user_id, data):
     telegram_chat_id = str(data.get("telegram_chat_id") or "").strip()
     if telegram_enabled and (not telegram_token or not telegram_chat_id):
         return 400, {"error": "Telegram needs a bot token and chat ID"}
+    if telegram_enabled and telegram_token.split(":", 1)[0] == telegram_chat_id:
+        return 400, {"error": "Telegram chat ID is the bot's own ID; enter your personal chat ID instead"}
     smtp_host = str(data.get("smtp_host") or "").strip()
     email_from = str(data.get("email_from") or "").strip()
     email_to = str(data.get("email_to") or "").strip()
@@ -710,7 +713,7 @@ def send_telegram_notification(settings, message):
     chat_id = settings.get("telegram_chat_id", "")
     request = Request(
         "https://api.telegram.org/bot%s/sendMessage" % token,
-        data=json.dumps({"chat_id": chat_id, "text": message}).encode("utf-8"),
+        data=json.dumps({"chat_id": chat_id, "text": message, "parse_mode": "MarkdownV2"}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -721,7 +724,66 @@ def send_telegram_notification(settings, message):
             return True, ""
         return False, str(result.get("description") or "Telegram rejected the message")
     except HTTPError as exc:
-        return False, "Telegram returned HTTP %s" % exc.code
+        description = _telegram_error_description(exc)
+        suffix = ": %s" % description if description else ""
+        return False, "Telegram returned HTTP %s%s" % (exc.code, suffix)
+    except (URLError, TimeoutError, OSError, ValueError):
+        return False, "Could not reach Telegram"
+
+
+def _telegram_error_description(exc):
+    try:
+        body = json.loads(exc.read(64 * 1024).decode("utf-8", "replace"))
+        return str(body.get("description") or "")
+    except (ValueError, OSError):
+        return ""
+
+
+def send_telegram_photo(settings, message, image_path):
+    """Send a photo with caption via Telegram sendPhoto (multipart upload)."""
+    token = settings.get("telegram_bot_token", "")
+    chat_id = settings.get("telegram_chat_id", "")
+    path = Path(image_path)
+    try:
+        photo = path.read_bytes()
+    except OSError:
+        return False, "Could not read generated image"
+    if len(photo) > 10 * 1024 * 1024:
+        return False, "Generated image exceeds the Telegram 10 MB photo limit"
+    boundary = "----LocalImageStudio" + secrets.token_hex(16)
+    content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    def _field(name, value):
+        return (
+            "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+            % (boundary, name, value)
+        ).encode("utf-8")
+    body = b"".join([
+        _field("chat_id", chat_id),
+        _field("caption", message[:1024]),
+        _field("parse_mode", "MarkdownV2"),
+        (
+            "--%s\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"%s\"\r\n"
+            "Content-Type: %s\r\n\r\n" % (boundary, path.name, content_type)
+        ).encode("utf-8"),
+        photo,
+        ("\r\n--%s--\r\n" % boundary).encode("utf-8"),
+    ])
+    request = Request(
+        "https://api.telegram.org/bot%s/sendPhoto" % token,
+        data=body,
+        headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=30) as response:
+            result = json.loads(response.read(64 * 1024).decode("utf-8"))
+        if result.get("ok") is True:
+            return True, ""
+        return False, str(result.get("description") or "Telegram rejected the photo")
+    except HTTPError as exc:
+        description = _telegram_error_description(exc)
+        suffix = ": %s" % description if description else ""
+        return False, "Telegram returned HTTP %s%s" % (exc.code, suffix)
     except (URLError, TimeoutError, OSError, ValueError):
         return False, "Could not reach Telegram"
 
@@ -763,7 +825,7 @@ def send_test_notification(user_id, channel):
     return False, "Configure and enable this notification channel first"
 
 
-def send_generation_notification(user_id, state, metadata, elapsed):
+def send_generation_notification(user_id, state, metadata, elapsed, image_path=None):
     settings = STORE.notification_settings(user_id)
     if not settings["telegram_enabled"] and not settings["email_enabled"]:
         return
@@ -778,15 +840,45 @@ def send_generation_notification(user_id, state, metadata, elapsed):
         format_duration(elapsed),
         metadata.get("w") or "—", metadata.get("h") or "—",
     )
+    prompt = re.sub(r"\s+", " ", str(metadata.get("prompt") or "")).strip()
+    if prompt:
+        message += '\nPrompt: "%s"' % prompt
+
+    def telegram_escape(value):
+        return re.sub(r"([_*\[\]()~`>#+\-=|{}.!])", r"\\\1", str(value))
+
+    def telegram_message(text):
+        # MarkdownV2 with the prompt as a blockquote caption.
+        head, sep, tail = text.partition("\nPrompt: ")
+        body = telegram_escape(head)
+        if sep and tail:
+            quoted = "\n".join(
+                "> " + telegram_escape(line) if line.strip() else ">"
+                for line in tail.strip().splitlines()
+            )
+            body += "\n\n" + quoted
+        return body
+
+    def send_telegram(settings, message):
+        formatted = telegram_message(message)
+        if state != "done" or not image_path:
+            return send_telegram_notification(settings, formatted)
+        ok, error = send_telegram_photo(settings, formatted, image_path)
+        if ok:
+            return ok, error
+        print("[notifications] Telegram photo delivery failed for user %s: %s; "
+              "sending text instead" % (user_id, error), file=sys.stderr)
+        return send_telegram_notification(settings, message)
+
     for channel, enabled, sender in (
-        ("Telegram", settings["telegram_enabled"], send_telegram_notification),
+        ("Telegram", settings["telegram_enabled"], send_telegram),
         ("email", settings["email_enabled"], send_email_notification),
     ):
         if not enabled:
             continue
-        ok, _error = sender(settings, message)
+        ok, error = sender(settings, message)
         if not ok:
-            print("[notifications] %s delivery failed for user %s" % (channel, user_id),
+            print("[notifications] %s delivery failed for user %s: %s" % (channel, user_id, error),
                   file=sys.stderr)
 
 
@@ -802,6 +894,8 @@ JOB = {
     "run_id": None, "user_id": LOCAL_USER_ID, "snapshot": None,
     "reference_paths": [],
 }
+QUEUE_LIMIT = 20
+LAST_RESULT = {"run_id": None, "state": None, "image": None, "elapsed": 0, "model": None}
 
 
 def _append(text):
@@ -836,16 +930,43 @@ def _progress():
         for label, rx in PROGRESS_PATTERNS:
             m = rx.search(line)
             if m:
-                a, b = int(m.group("cur")), int(m.group("total"))
+                groups = m.groupdict()
+                if groups.get("cur") is None:
+                    continue
+                a = int(groups["cur"])
+                b = int(groups["total"]) if groups.get("total") else 100
                 if b > 0:
                     return {"label": label, "cur": a, "total": b,
-                            "eta": m.groupdict().get("eta")}
+                            "eta": groups.get("eta")}
     return None
 
 
-def status_payload():
+def status_payload(summary=False):
     with LOCK:
         end = JOB["ended"] if JOB["state"] != "running" else time.time()
+        if summary:
+            return {
+                "state": JOB["state"],
+                "elapsed": round(end - JOB["started"], 1) if JOB["started"] else 0,
+                "progress": _progress() if JOB["state"] == "running" else None,
+                "queue_count": len(STORE.queued_runs()),
+                "run_id": JOB.get("run_id"),
+                "model": JOB["model"],
+                "last_result": dict(LAST_RESULT),
+            }
+        queue = []
+        queued_position = 0
+        for item in STORE.queue_items():
+            snapshot = item["payload"].get("snapshot") or {}
+            if item["state"] == "queued":
+                queued_position += 1
+            queue.append({
+                "run_id": item["run_id"], "state": item["state"],
+                "position": queued_position if item["state"] == "queued" else 0,
+                "model": snapshot.get("model"), "model_label": snapshot.get("model_label"),
+                "prompt": snapshot.get("prompt"), "w": snapshot.get("w"), "h": snapshot.get("h"),
+                "snapshot": snapshot,
+            })
         return {
             "state": JOB["state"],
             "log": "\n".join(JOB["lines"][-300:] + [JOB["cur"]]),
@@ -856,15 +977,128 @@ def status_payload():
             "model": JOB["model"],
             "w": JOB["w"], "h": JOB["h"],
             "snapshot": dict(JOB["snapshot"]) if JOB.get("snapshot") else None,
+            "queue": queue,
+            "queue_count": queued_position,
+            "run_id": JOB.get("run_id"),
+            "last_result": dict(LAST_RESULT),
         }
 
 
-def generation_reference_image(run_id, index):
-    """Return one temporary reference image for the current active generation."""
+def _start_next_job():
+    """Start the oldest queued generation when no job is running."""
+    while True:
+        with LOCK:
+            if JOB["state"] == "running":
+                return False
+            item = STORE.next_queued_run()
+            if item is None:
+                return False
+            if not STORE.mark_generation_running(item["run_id"]):
+                continue
+            payload = item["payload"]
+            meta = payload.get("meta") or {}
+            cmd = list(payload.get("cmd") or [])
+            # A resumed run reuses its original output path; if that file
+            # already exists the UNIQUE(output_filename) finish would crash,
+            # so uniquify instead of colliding.
+            out_path = Path(payload.get("out_path") or "")
+            if out_path.name and out_path.exists():
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                unique = out_path.with_name(
+                    "%s-%s-%s%s" % (out_path.stem, stamp, item["run_id"][:8], out_path.suffix))
+                payload["out_path"] = str(unique)
+                cmd = [str(unique) if str(part) == str(out_path) else part for part in cmd]
+            JOB.update(
+                state="running", lines=[], cur="", pending_cr=False,
+                started=time.time(), ended=0.0, image=None, proc=None,
+                cancelled=False, returncode=None,
+                model=meta.get("model"), w=meta.get("w"), h=meta.get("h"),
+                run_id=item["run_id"], user_id=payload.get("user_id", LOCAL_USER_ID),
+                snapshot=payload.get("snapshot"),
+                reference_paths=list(meta.get("_input_paths") or []),
+            )
+            _append("$ " + " ".join(shlex.quote(str(part)) for part in cmd) + "\n")
+            threading.Thread(
+                target=run_job,
+                args=(cmd, payload.get("env") or {}, Path(payload.get("out_path") or ""), meta),
+                daemon=True,
+            ).start()
+            return True
+
+
+def _queue_item_from_record(run_id, state, payload):
+    snapshot = payload.get("snapshot") or {}
+    return {
+        "run_id": run_id, "state": state,
+        "model": snapshot.get("model"), "model_label": snapshot.get("model_label"),
+        "prompt": snapshot.get("prompt"), "w": snapshot.get("w"), "h": snapshot.get("h"),
+        "snapshot": snapshot,
+    }
+
+
+def job_status_payload(run_id, user_id=LOCAL_USER_ID):
+    """Lookup one generation by run_id for API/agent clients."""
     with LOCK:
-        if JOB["state"] != "running" or JOB.get("run_id") != run_id:
+        if JOB.get("run_id") == run_id:
+            if JOB["state"] == "running":
+                return 200, {
+                    "run_id": run_id, "state": "running",
+                    "snapshot": dict(JOB.get("snapshot") or {}),
+                    "progress": _progress(),
+                    "elapsed": round(time.time() - JOB["started"], 1) if JOB["started"] else 0,
+                    "image": None, "output_url": None,
+                }
+            state = JOB["state"]
+            image = JOB.get("image")
+            return 200, {
+                "run_id": run_id,
+                "state": "succeeded" if state == "done" else state,
+                "snapshot": dict(JOB.get("snapshot") or {}),
+                "progress": None,
+                "elapsed": round(JOB["ended"] - JOB["started"], 1) if JOB["started"] and JOB["ended"] else 0,
+                "image": image,
+                "output_url": ("/outputs/" + image) if image else None,
+                "returncode": JOB.get("returncode"),
+            }
+        for item in STORE.queue_items(user_id):
+            if item["run_id"] == run_id:
+                body = _queue_item_from_record(run_id, item["state"], item["payload"])
+                return 200, {**body, "image": None, "output_url": None}
+        record = STORE.generation_run_record(run_id, user_id)
+        if record is None:
+            return 404, {"error": "Generation not found", "run_id": run_id}
+        payload = record["payload"]
+        body = _queue_item_from_record(run_id, record["state"], payload)
+        if record["state"] == "succeeded" and not body.get("snapshot"):
+            body["snapshot"] = {
+                "run_id": run_id, "model": record.get("model"),
+                "w": record.get("w"), "h": record.get("h"),
+                "prompt": body.get("prompt"),
+            }
+            body["model"] = record.get("model")
+            body["w"] = record.get("w")
+            body["h"] = record.get("h")
+        image = record.get("output_filename")
+        if image and not (OUT_DIR / image).exists():
+            image = None
+        return 200, {**body, "image": image,
+                     "output_url": ("/outputs/" + image) if image else None,
+                     "ended_at": record.get("ended_at"),
+                     "duration_seconds": record.get("duration_seconds")}
+
+
+def generation_reference_image(run_id, index, user_id=LOCAL_USER_ID):
+    """Return a reference image for the active or a retained queued/failed generation."""
+    with LOCK:
+        paths = None
+        if JOB["state"] == "running" and JOB.get("run_id") == run_id:
+            paths = JOB.get("reference_paths") or []
+        else:
+            record = STORE.generation_run_record(run_id, user_id)
+            if record and record["state"] in ("queued", "failed", "cancelled"):
+                paths = (record["payload"].get("meta") or {}).get("_input_paths") or []
+        if paths is None:
             return None
-        paths = JOB.get("reference_paths") or []
         if index < 0 or index >= len(paths):
             return None
         path = Path(paths[index])
@@ -917,14 +1151,15 @@ def run_job(cmd, env, out_path, meta):
             _append("Failed to start: %s\n" % e)
             JOB.update(state="error", ended=time.time(), returncode=-1, reference_paths=[])
             elapsed = max(0.0, JOB["ended"] - JOB["started"])
+            LAST_RESULT.update(run_id=run_id, state="error", image=None,
+                               elapsed=elapsed, model=meta.get("model"))
         if run_id:
             STORE.finish_generation_run(run_id, "failed", elapsed)
         threading.Thread(
             target=send_generation_notification,
             args=(user_id, "error", meta, elapsed), daemon=True,
         ).start()
-        for input_path in meta.get("_input_paths", []):
-            Path(input_path).unlink(missing_ok=True)
+        _start_next_job()
         return
     with LOCK:
         JOB["proc"] = proc
@@ -980,19 +1215,36 @@ def run_job(cmd, env, out_path, meta):
         elapsed = max(0.0, JOB["ended"] - JOB["started"])
         completed_filename = JOB["image"] if final_state == "done" else None
         JOB["reference_paths"] = []
-    if run_id:
-        STORE.finish_generation_run(
-            run_id,
-            "succeeded" if final_state == "done" else
-            "cancelled" if final_state == "cancelled" else "failed",
-            elapsed, completed_filename,
-        )
+        LAST_RESULT.update(run_id=run_id, state=final_state, image=completed_filename,
+                           elapsed=elapsed, model=meta.get("model"))
+    try:
+        if run_id:
+            STORE.finish_generation_run(
+                run_id,
+                "succeeded" if final_state == "done" else
+                "cancelled" if final_state == "cancelled" else "failed",
+                elapsed, completed_filename,
+            )
+    except Exception as exc:
+        # Never let bookkeeping kill the worker: the queue must advance.
+        print("[jobs] finish_generation_run failed for %s: %s" % (run_id, exc),
+              file=sys.stderr)
+        try:
+            STORE.finish_generation_run(run_id, "failed", elapsed, None)
+        except Exception:
+            pass
     threading.Thread(
         target=send_generation_notification,
-        args=(user_id, final_state, meta, elapsed), daemon=True,
+        args=(user_id, final_state, meta, elapsed,
+              str(out_path) if final_state == "done" else None), daemon=True,
     ).start()
-    for input_path in meta.get("_input_paths", []):
-        Path(input_path).unlink(missing_ok=True)
+    if final_state in ("done", "cancelled"):
+        for input_path in meta.get("_input_paths", []):
+            Path(input_path).unlink(missing_ok=True)
+    try:
+        _start_next_job()
+    except Exception as exc:
+        print("[jobs] failed to start next queued job: %s" % exc, file=sys.stderr)
 
 
 def start_job(data, user_id=LOCAL_USER_ID):
@@ -1180,57 +1432,64 @@ def start_job(data, user_id=LOCAL_USER_ID):
 
     reference_bytes = sum(Path(path).stat().st_size for path in input_paths)
     run_config = generation_estimate_config(m, data, len(input_paths), reference_bytes)
+    run_id = str(uuid.uuid4())
+    references = []
+    for index in range(len(input_paths)):
+        name = (
+            aligned_names[index] if index < len(aligned_names) else ""
+        ) or (
+            aligned_sources[index] if index < len(aligned_sources) else ""
+        ) or ("Reference image %d" % (index + 1))
+        references.append({
+            "name": name,
+            "url": "/api/generation-references/%s/%d" % (run_id, index),
+        })
+    run_snapshot = {
+        "run_id": run_id,
+        "model": m["id"],
+        "model_label": m["label"],
+        "runner": ", ".join(m.get("script", [])) if m["kind"] == "script" else m.get("cmd", "Unknown command"),
+        "prompt": prompt,
+        "neg": neg,
+        "w": w,
+        "h": h,
+        "steps": steps,
+        "seed": seed,
+        "cfg": cfg,
+        "offload": offload if m.get("offload") else None,
+        "image_strength": image_strength,
+        "extra": data.get("extra") or "",
+        "collection": collection,
+        "references": references,
+    }
+    meta["_run_id"] = run_id
+    meta["_user_id"] = user_id
+    payload = {"cmd": cmd, "env": env, "out_path": str(out_path), "meta": meta,
+               "snapshot": run_snapshot, "user_id": user_id}
     with LOCK:
-        if JOB["state"] == "running":
+        if len(STORE.queued_runs(user_id)) >= QUEUE_LIMIT:
             for input_path in input_paths:
                 Path(input_path).unlink(missing_ok=True)
-            return 409, {"error": "A job is already running"}
+            return 409, {"error": "Generation queue is full (%d waiting)" % QUEUE_LIMIT}
         try:
-            run_id = STORE.start_generation_run(run_config, user_id)
+            STORE.enqueue_generation_run(run_config, user_id, payload, run_id)
         except Exception as exc:
             for input_path in input_paths:
                 Path(input_path).unlink(missing_ok=True)
             return 500, {"error": "Could not save generation history: %s" % exc}
-        started = time.time()
-        references = []
-        for index in range(len(input_paths)):
-            name = (
-                aligned_names[index] if index < len(aligned_names) else ""
-            ) or (
-                aligned_sources[index] if index < len(aligned_sources) else ""
-            ) or ("Reference image %d" % (index + 1))
-            references.append({
-                "name": name,
-                "url": "/api/generation-references/%s/%d" % (run_id, index),
-            })
-        run_snapshot = {
-            "run_id": run_id,
-            "model": m["id"],
-            "model_label": m["label"],
-            "runner": ", ".join(m.get("script", [])) if m["kind"] == "script" else m.get("cmd", "Unknown command"),
-            "prompt": prompt,
-            "neg": neg,
-            "w": w,
-            "h": h,
-            "steps": steps,
-            "seed": seed,
-            "cfg": cfg,
-            "offload": offload if m.get("offload") else None,
-            "image_strength": image_strength,
-            "extra": data.get("extra") or "",
-            "collection": collection,
-            "references": references,
-        }
-        meta["_run_id"] = run_id
-        meta["_user_id"] = user_id
-        JOB.update(state="running", lines=[], cur="", pending_cr=False,
-                   started=started, ended=0.0, image=None, proc=None,
-                   cancelled=False, returncode=None, model=m["id"], w=w, h=h,
-                   run_id=run_id, user_id=user_id, snapshot=run_snapshot,
-                   reference_paths=list(input_paths))
-        _append("$ " + " ".join(shlex.quote(c) for c in cmd) + "\n")
-    threading.Thread(target=run_job, args=(cmd, env, out_path, meta), daemon=True).start()
-    return 200, {"ok": True, "run_id": run_id, "snapshot": run_snapshot}
+    if _start_next_job():
+        with LOCK:
+            started_here = JOB.get("run_id") == run_id
+        if started_here:
+            return 200, {"ok": True, "run_id": run_id, "started": True,
+                         "position": 0, "snapshot": run_snapshot}
+    queued = STORE.queued_runs(user_id)
+    position = next(
+        (index + 1 for index, item in enumerate(queued) if item["run_id"] == run_id),
+        len(queued) + 1,
+    )
+    return 200, {"ok": True, "run_id": run_id, "started": False, "queued": True,
+                 "position": position, "snapshot": run_snapshot}
 
 
 def cancel_job():
@@ -1246,6 +1505,153 @@ def cancel_job():
     except (ProcessLookupError, PermissionError, OSError):
         pass
     return {"ok": True}
+
+
+def cancel_queue_item(run_id, user_id=LOCAL_USER_ID):
+    if not isinstance(run_id, str) or not run_id:
+        return 400, {"error": "run_id is required"}
+    active_proc = None
+    cancelled_payload = None
+    was_active = False
+    with LOCK:
+        if JOB["state"] == "running" and JOB.get("run_id") == run_id:
+            JOB["cancelled"] = True
+            active_proc = JOB["proc"]
+            was_active = True
+        else:
+            cancelled_payload = STORE.cancel_queued_run(run_id, user_id)
+    if was_active:
+        if active_proc is not None:
+            try:
+                os.killpg(os.getpgid(active_proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        return 200, {"ok": True, "cancelled": run_id, "was": "active"}
+    if cancelled_payload is None:
+        return 404, {"error": "Queued generation not found"}
+    # A deliberate cancel removes the item from the list (unlike a failure,
+    # which stays for retry); the cancellation notification still goes out.
+    with LOCK:
+        STORE.dismiss_retained_run(run_id, user_id)
+    meta = cancelled_payload.get("meta") or {}
+    for input_path in meta.get("_input_paths", []):
+        Path(input_path).unlink(missing_ok=True)
+    threading.Thread(
+        target=send_generation_notification,
+        args=(user_id, "cancelled", meta, 0), daemon=True,
+    ).start()
+    return 200, {"ok": True, "cancelled": run_id, "was": "queued"}
+
+
+def _lite_dimensions(width, height):
+    width = max(256, int(width or 512))
+    height = max(256, int(height or 512))
+    longest = max(width, height)
+    if longest <= 512:
+        return width, height
+    scale = 512 / longest
+    lite_w = max(256, int(round(width * scale / 16.0)) * 16)
+    lite_h = max(256, int(round(height * scale / 16.0)) * 16)
+    return lite_w, lite_h
+
+
+def _retry_queue_item_lite(run_id, user_id):
+    with LOCK:
+        record = STORE.generation_run_record(run_id, user_id)
+    if record is None or record["state"] not in ("failed", "cancelled"):
+        return 404, {"error": "Failed or cancelled generation not found"}
+    payload = record["payload"]
+    if not payload.get("cmd"):
+        return 404, {"error": "No saved details for this generation"}
+    meta = payload.get("meta") or {}
+    snapshot = payload.get("snapshot") or {}
+    model_id = snapshot.get("model") or meta.get("model")
+    model = get_model(model_id)
+    if not model:
+        return 400, {"error": "Unknown model"}
+    lite_w, lite_h = _lite_dimensions(
+        snapshot.get("w") or meta.get("w"), snapshot.get("h") or meta.get("h"))
+    images = []
+    mime_by_ext = {".png": "image/png", ".jpg": "image/jpeg",
+                   ".jpeg": "image/jpeg", ".webp": "image/webp"}
+    for path_str in meta.get("_input_paths") or []:
+        path = Path(path_str)
+        mime = mime_by_ext.get(path.suffix.lower())
+        if not mime:
+            continue
+        try:
+            encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        except OSError:
+            continue
+        images.append("data:%s;base64,%s" % (mime, encoded))
+    data = {
+        "model": model_id,
+        "prompt": snapshot.get("prompt") or meta.get("prompt") or "",
+        "neg": meta.get("neg") or snapshot.get("neg") or "",
+        "w": lite_w, "h": lite_h,
+        "steps": meta.get("steps"),
+        "seed": meta.get("seed") if meta.get("seed") is not None else "",
+        "cfg": meta.get("cfg"),
+        "image_strength": meta.get("image_strength"),
+        "offload": True if model.get("offload") else meta.get("offload", False),
+        "extra": meta.get("extra") or snapshot.get("extra") or "",
+        "collection": snapshot.get("collection") or meta.get("collection") or "",
+        "hf_token": (payload.get("env") or {}).get("HF_TOKEN", ""),
+        "images": images,
+        "source_images": meta.get("source_images") or [],
+        "source_image_names": meta.get("source_image_names") or [],
+        "source_asset_ids": meta.get("_source_asset_ids") or [],
+    }
+    code, body = start_job(data, user_id)
+    if code == 200:
+        body = {**body, "retried_from": run_id, "lite": True}
+    return code, body
+
+
+def retry_queue_item(run_id, user_id=LOCAL_USER_ID, lite=False):
+    if not isinstance(run_id, str) or not run_id:
+        return 400, {"error": "run_id is required"}
+    if lite:
+        return _retry_queue_item_lite(run_id, user_id)
+    with LOCK:
+        record = STORE.generation_run_record(run_id, user_id)
+        if record is None:
+            return 404, {"error": "Failed or cancelled generation not found"}
+        if not record["payload"].get("cmd"):
+            return 404, {"error": "No saved details for this generation"}
+        retried = STORE.retry_generation_run(run_id, user_id)
+    if not retried:
+        return 404, {"error": "Failed or cancelled generation not found"}
+    _start_next_job()
+    return 200, {"ok": True, "run_id": run_id, "queued": True}
+
+
+def dismiss_queue_item(run_id, user_id=LOCAL_USER_ID):
+    if not isinstance(run_id, str) or not run_id:
+        return 400, {"error": "run_id is required"}
+    with LOCK:
+        record = STORE.generation_run_record(run_id, user_id)
+        if record is None:
+            return 404, {"error": "Generation not found"}
+        if record["state"] not in ("failed", "cancelled"):
+            return 409, {"error": "Only failed or cancelled generations can be removed from the list"}
+        payload = STORE.dismiss_retained_run(run_id, user_id)
+    if payload is None:
+        return 404, {"error": "Failed or cancelled generation not found"}
+    meta = payload.get("meta") or {}
+    for input_path in meta.get("_input_paths", []):
+        Path(input_path).unlink(missing_ok=True)
+    return 200, {"ok": True, "dismissed": run_id}
+
+
+def reorder_queue(run_ids, user_id=LOCAL_USER_ID):
+    if not isinstance(run_ids, list) or not all(isinstance(item, str) for item in run_ids):
+        return 400, {"error": "run_ids must be a list of generation IDs"}
+    with LOCK:
+        reordered = STORE.reorder_queued_runs(user_id, run_ids)
+    if not reordered:
+        return 400, {"error": "Run IDs must match the current queue"}
+    return 200, {"ok": True, "queue": run_ids}
 
 
 def gallery(user_id="local"):
@@ -1757,6 +2163,66 @@ def print_startup_qr(url):
         print_studio_urls(url)
 
 
+API_DOCS_PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local Image Studio — API documentation</title>
+<style>
+:root{--bg:#f6f6f4;--panel:#fff;--text:#1c1c1a;--muted:#6b6b66;--line:#dcdcd6;--accent:#3b5bdb;--code:#efefea}
+@media (prefers-color-scheme:dark){:root{--bg:#141413;--panel:#1d1d1b;--text:#ecece8;--muted:#9a9a93;--line:#34342f;--accent:#748ffc;--code:#101010}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:880px;margin:0 auto;padding:28px 20px 60px}
+h1{font-size:24px;margin:0 0 6px}
+h2{font-size:17px;margin:30px 0 8px}
+p{color:var(--muted)}
+a{color:var(--accent)}
+code{background:var(--code);border-radius:5px;padding:1px 6px;font-size:.85em}
+pre{background:var(--code);border-radius:10px;padding:14px;overflow:auto;font-size:12.5px}
+.ep{display:grid;grid-template-columns:86px 1fr;gap:10px;align-items:baseline;padding:9px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);margin:6px 0}
+.m{font-weight:700;font-size:11px;text-align:center;border-radius:6px;padding:3px 0}
+.m.get{background:#2b8a3e22;color:#2b8a3e}.m.post{background:#3b5bdb22;color:var(--accent)}
+.ep .s{color:var(--muted);font-size:13px;display:block}
+.ep code{background:none;padding:0}
+@media(max-width:560px){.ep{grid-template-columns:64px 1fr}}
+</style></head><body><main>
+<h1>Local Image Studio — API</h1>
+<p>OpenAPI <span id="ver">…</span> · Local and unauthenticated for now; authentication arrives later. The machine-readable spec is at <a href="/api/openapi.json"><code>/api/openapi.json</code></a> and this page is rendered from it, so it stays current. <a href="/">← Back to the studio</a></p>
+<div id="ops">Loading…</div>
+<h2>Quick start (curl)</h2>
+<pre># submit a generation (starts now or joins the queue)
+curl -s -X POST http://127.0.0.1:7860/api/generate -H 'Content-Type: application/json' \
+  -d '{"model":"flux3","prompt":"a lighthouse at dawn","w":768,"h":768}'
+
+# poll or look up one job
+curl -s 'http://127.0.0.1:7860/api/status?summary=1'
+curl -s http://127.0.0.1:7860/api/jobs/&lt;run_id&gt;
+
+# queue controls
+curl -s -X POST http://127.0.0.1:7860/api/queue/retry -H 'Content-Type: application/json' -d '{"run_id":"&lt;run_id&gt;","lite":true}'
+curl -s -X POST http://127.0.0.1:7860/api/queue/cancel -H 'Content-Type: application/json' -d '{"run_id":"&lt;run_id&gt;"}'</pre>
+<script>
+fetch('/api/openapi.json').then(r=>r.json()).then(spec=>{
+  document.getElementById('ver').textContent = 'v' + spec.info.version;
+  const host = document.getElementById('ops');
+  host.replaceChildren();
+  const groups = {};
+  for (const [path, ops] of Object.entries(spec.paths)) {
+    for (const [method, op] of Object.entries(ops)) {
+      const row = document.createElement('div'); row.className = 'ep';
+      const badge = document.createElement('span'); badge.className = 'm ' + method; badge.textContent = method.toUpperCase();
+      const right = document.createElement('span');
+      const sc = document.createElement('code'); sc.textContent = path; right.appendChild(sc);
+      if (op.summary) { const s = document.createElement('span'); s.className = 's'; s.textContent = op.summary; right.appendChild(s); }
+      row.append(badge, right); host.appendChild(row);
+    }
+  }
+}).catch(()=>{ document.getElementById('ops').textContent = 'Could not load the API specification.'; });
+</script>
+</main></body></html>
+"""
+
+
 # ----------------------------------------------------------------------------
 # HTTP server
 # ----------------------------------------------------------------------------
@@ -1808,6 +2274,7 @@ class Handler(BaseHTTPRequestHandler):
             groups = storage_groups()
             by_id = {group["id"]: group for group in groups}
             usage_by_model = STORE.model_usage_statistics()
+            hidden_model_ids = set(STORE.hidden_model_ids(current_user_id(self)))
             for m in MODELS:
                 info = model_info(m)
                 components = MODEL_COMPONENTS.get(m["id"], {})
@@ -1860,6 +2327,7 @@ class Handler(BaseHTTPRequestHandler):
                              "requires_images": bool(m.get("requires_images")) or m["kind"] == "mflux-edit",
                              "max_images": min(20, int(m.get("max_images", 20))),
                              "available": info["available"], "hint": info["hint"],
+                             "visible": m["id"] not in hidden_model_ids,
                              "storage_bytes": storage.get("bytes", 0),
                               "storage_status": (
                                   "partial" if m["id"] == "moss-image-nsfw-edit"
@@ -1881,15 +2349,42 @@ class Handler(BaseHTTPRequestHandler):
             run_id, raw_index = parts[2], parts[3]
             if not re.fullmatch(r"[0-9a-f-]{36}", run_id) or not raw_index.isdigit():
                 return self._send(404, {"error": "Reference image not found"})
-            image = generation_reference_image(run_id, int(raw_index))
+            image = generation_reference_image(run_id, int(raw_index), current_user_id(self))
             if image is None:
                 return self._send(404, {"error": "Reference image not found"})
             content, content_type = image
             return self._send(200, content, content_type, {
                 "Cache-Control": "private, no-store",
             })
+        if path == "/api/openapi.json":
+            return self._send(200, OPENAPI_SPEC)
+        if path == "/api/docs":
+            return self._send(200, API_DOCS_PAGE, "text/html; charset=utf-8")
+        if path.startswith("/api/jobs/"):
+            run_id = unquote(path[len("/api/jobs/"):])
+            if not re.fullmatch(r"[0-9a-f-]{36}", run_id):
+                return self._send(400, {"error": "Invalid run_id"})
+            code, body = job_status_payload(run_id, current_user_id(self))
+            return self._send(code, body)
         if path == "/api/status":
-            return self._send(200, status_payload())
+            summary = "summary=1" in urlparse(self.path).query.split("&")
+            return self._send(200, status_payload(summary=summary))
+        if path == "/api/failed-generations":
+            limit = 100
+            for part in urlparse(self.path).query.split("&"):
+                if part.startswith("limit="):
+                    try:
+                        limit = max(1, min(100, int(part.split("=", 1)[1])))
+                    except ValueError:
+                        limit = 100
+            items = STORE.failed_generations(current_user_id(self), limit)
+            for item in items:
+                model = get_model(item["model"]) or {}
+                item["model_label"] = (
+                    (item.get("snapshot") or {}).get("model_label")
+                    or model.get("label") or item["model"]
+                )
+            return self._send(200, items)
         if path == "/api/prompt-vault":
             code, body = get_prompt_vault()
             return self._send(code, body)
@@ -1999,6 +2494,22 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/settings/notifications":
             code, body = save_user_notification_settings(current_user_id(self), data)
             return self._send(code, body)
+        if path == "/api/settings/models/visibility":
+            model_id = data.get("model_id")
+            if model_id not in {model["id"] for model in MODELS}:
+                return self._send(400, {"error": "Unknown model"})
+            if not isinstance(data.get("visible"), bool):
+                return self._send(400, {"error": "visible must be true or false"})
+            try:
+                hidden = STORE.set_model_visible(
+                    current_user_id(self), model_id, data["visible"]
+                )
+            except Exception:
+                return self._send(500, {"error": "Could not save model visibility"})
+            return self._send(200, {
+                "ok": True, "model_id": model_id, "visible": data["visible"],
+                "hidden_model_ids": hidden,
+            })
         if path == "/api/settings/notifications/test":
             channel = data.get("channel")
             if channel not in ("telegram", "email"):
@@ -2016,6 +2527,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(code, body)
         if path == "/api/prompt-vault/delete":
             code, body = delete_prompt_idea(data)
+            return self._send(code, body)
+        if path == "/api/queue/cancel":
+            code, body = cancel_queue_item(data.get("run_id"), current_user_id(self))
+            return self._send(code, body)
+        if path == "/api/queue/reorder":
+            code, body = reorder_queue(data.get("run_ids"), current_user_id(self))
+            return self._send(code, body)
+        if path == "/api/queue/retry":
+            code, body = retry_queue_item(
+                data.get("run_id"), current_user_id(self),
+                lite=data.get("lite") is True,
+            )
+            return self._send(code, body)
+        if path == "/api/queue/dismiss":
+            code, body = dismiss_queue_item(data.get("run_id"), current_user_id(self))
             return self._send(code, body)
         if path == "/api/cancel":
             return self._send(200, cancel_job())
@@ -2091,6 +2617,224 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "not found"})
 
 
+OPENAPI_SPEC = {
+    "openapi": "3.1.0",
+    "info": {
+        "title": "Local Image Studio API",
+        "version": "1.0.0",
+        "description": (
+            "Local, unauthenticated API for the image generation studio. "
+            "Every action the generation form can do is available here, "
+            "including the persistent generation queue: submit jobs, poll "
+            "status, cancel, reorder, retry (optionally with lower memory "
+            "load), dismiss retained failures, browse the gallery and "
+            "manage assets, prompt ideas, model visibility, notifications "
+            "and NSFW reveal. The spec is served from the studio itself "
+            "and updates whenever endpoints change."
+        ),
+    },
+    "servers": [{"url": "/", "description": "This studio"}],
+    "paths": {
+        "/": {"get": {"summary": "Studio web UI", "operationId": "getUi",
+                      "responses": {"200": {"description": "HTML page"}}}},
+        "/api/docs": {"get": {"summary": "API documentation page (this spec, rendered)",
+                              "operationId": "getDocs",
+                              "responses": {"200": {"description": "HTML page"}}}},
+        "/api/openapi.json": {"get": {"summary": "This OpenAPI specification",
+                                      "operationId": "getOpenApi",
+                                      "responses": {"200": {"description": "OpenAPI JSON"}}}},
+        "/api/status": {"get": {
+            "summary": "Full studio status: active job, log, progress and queue",
+            "operationId": "getStatus",
+            "parameters": [{"name": "summary", "in": "query", "schema": {"type": "string", "enum": ["1"]},
+                            "description": "When 1, returns a lightweight summary (state, progress, queue_count, last_result) for cheap polling."}],
+            "responses": {"200": {"description": "Status payload"}}}},
+        "/api/jobs/{run_id}": {"get": {
+            "summary": "Status of one generation by run_id (active, queued, retained or finished)",
+            "operationId": "getJob",
+            "parameters": [{"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}],
+            "responses": {"200": {"description": "Job status"},
+                          "404": {"description": "Generation not found"}}}},
+        "/api/models": {"get": {"summary": "Model catalog with availability and form visibility",
+                                "operationId": "listModels",
+                                "responses": {"200": {"description": "Array of models"}}}},
+        "/api/model-help": {"get": {
+            "summary": "CLI help text for a model",
+            "operationId": "getModelHelp",
+            "parameters": [{"name": "model", "in": "query", "required": True, "schema": {"type": "string"}}],
+            "responses": {"200": {"description": "Help payload"}}}},
+        "/api/generate": {"post": {
+            "summary": "Submit a generation (starts immediately or joins the persistent queue)",
+            "operationId": "generate",
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GenerateRequest"}}}},
+            "responses": {"200": {"description": "Started or queued job with run_id and position"},
+                          "400": {"description": "Invalid request"},
+                          "409": {"description": "Queue full"}}}},
+        "/api/estimate": {"post": {
+            "summary": "Estimate duration/configuration for a generation",
+            "operationId": "estimateGeneration",
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object", "properties": {"model": {"type": "string"}}}}}},
+            "responses": {"200": {"description": "Estimate payload"}}}},
+        "/api/cancel": {"post": {"summary": "Cancel the active generation (queue continues)",
+                                 "operationId": "cancelActive",
+                                 "responses": {"200": {"description": "Result"}}}},
+        "/api/queue/cancel": {"post": {
+            "summary": "Cancel a queued generation (removed from the list; notification still sent)",
+            "operationId": "cancelQueued",
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RunIdRequest"}}}},
+            "responses": {"200": {"description": "Cancelled"},
+                          "404": {"description": "Not found"}}}},
+        "/api/queue/reorder": {"post": {
+            "summary": "Reorder waiting generations",
+            "operationId": "reorderQueue",
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object", "required": ["run_ids"], "properties": {"run_ids": {"type": "array", "items": {"type": "string"}}}}}}},
+            "responses": {"200": {"description": "New queue order"},
+                          "400": {"description": "IDs do not match the current queue"}}}},
+        "/api/queue/retry": {"post": {
+            "summary": "Retry a retained failed/cancelled generation; with lite=true, with lower memory load (<=512px longest side, offload on when supported)",
+            "operationId": "retryGeneration",
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object", "required": ["run_id"], "properties": {"run_id": {"type": "string"}, "lite": {"type": "boolean"}}}}}},
+            "responses": {"200": {"description": "Retried / enqueued"},
+                          "404": {"description": "Not found or no saved details"}}}},
+        "/api/queue/dismiss": {"post": {
+            "summary": "Remove a retained failed/cancelled generation from the list (deletes its saved payload and reference files)",
+            "operationId": "dismissGeneration",
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RunIdRequest"}}}},
+            "responses": {"200": {"description": "Dismissed"},
+                          "404": {"description": "Not found"},
+                          "409": {"description": "Only failed/cancelled items can be dismissed"}}}},
+        "/api/failed-generations": {"get": {
+            "summary": "Latest failed generations (up to 100) for reloading into the form",
+            "operationId": "listFailed",
+            "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100}}],
+            "responses": {"200": {"description": "Failed generations (newest first)"}}}},
+        "/api/gallery": {"get": {"summary": "Gallery images with metadata (NSFW-redacted while locked)",
+                                 "operationId": "listGallery",
+                                 "responses": {"200": {"description": "Gallery items"}}}},
+        "/api/gallery/update": {"post": {"summary": "Update gallery metadata (prompt, favorite, collection, tags, NSFW)",
+                                        "operationId": "updateGalleryItem",
+                                        "responses": {"200": {"description": "Result"}}}},
+        "/api/gallery/delete-many": {"post": {"summary": "Delete gallery images in bulk (favorites protected unless include_favorites)",
+                                              "operationId": "deleteMany",
+                                              "responses": {"200": {"description": "Result"}}}},
+        "/api/delete": {"post": {"summary": "Delete one gallery image",
+                                 "operationId": "deleteImage",
+                                 "responses": {"200": {"description": "Result"}}}},
+        "/api/media/favorite": {"post": {"summary": "Favorite/unfavorite media",
+                                         "operationId": "setFavorite",
+                                         "responses": {"200": {"description": "Result"}}}},
+        "/api/gallery/featured": {"post": {"summary": "Feature/unfeature an image",
+                                           "operationId": "setFeatured",
+                                           "responses": {"200": {"description": "Result"}}}},
+        "/api/assets": {
+            "get": {"summary": "List uploaded reference assets", "operationId": "listAssets",
+                    "responses": {"200": {"description": "Assets"}}},
+            "post": {"summary": "Upload a reference asset", "operationId": "uploadAsset",
+                     "responses": {"200": {"description": "Asset"},
+                                   "201": {"description": "Created"}}}},
+        "/api/assets/delete": {"post": {"summary": "Delete an asset (keeps a tombstone)",
+                                        "operationId": "deleteAsset",
+                                        "responses": {"200": {"description": "Result"}}}},
+        "/api/prompt-vault": {"get": {"summary": "Saved prompt ideas (shared across clients)",
+                                      "operationId": "listPromptIdeas",
+                                      "responses": {"200": {"description": "Prompt ideas"}}}},
+        "/api/prompt-vault/save": {"post": {"summary": "Save a prompt idea",
+                                            "operationId": "savePromptIdea",
+                                            "responses": {"200": {"description": "Result"}}}},
+        "/api/prompt-vault/delete": {"post": {"summary": "Delete a prompt idea",
+                                              "operationId": "deletePromptIdea",
+                                              "responses": {"200": {"description": "Result"}}}},
+        "/api/settings/models/visibility": {"post": {
+            "summary": "Show/hide a model in the generation form",
+            "operationId": "setModelVisibility",
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object", "required": ["model_id", "visible"], "properties": {"model_id": {"type": "string"}, "visible": {"type": "boolean"}}}}}},
+            "responses": {"200": {"description": "Visibility saved"},
+                          "400": {"description": "Unknown model or invalid flag"}}}},
+        "/api/settings/notifications": {
+            "get": {"summary": "Notification settings (secrets never returned)",
+                    "operationId": "getNotificationSettings",
+                    "responses": {"200": {"description": "Settings"}}},
+            "post": {"summary": "Save notification settings (Telegram/SMTP)",
+                     "operationId": "saveNotificationSettings",
+                     "responses": {"200": {"description": "Saved settings"},
+                                   "400": {"description": "Invalid configuration"}}}},
+        "/api/settings/notifications/test": {"post": {
+            "summary": "Send a test notification on a channel",
+            "operationId": "testNotification",
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object", "required": ["channel"], "properties": {"channel": {"type": "string", "enum": ["telegram", "email"]}}}}}},
+            "responses": {"200": {"description": "Sent"},
+                          "400": {"description": "Channel not configured/enabled"}}}},
+        "/api/storage": {"get": {"summary": "Model storage and disk usage",
+                                 "operationId": "getStorage",
+                                 "responses": {"200": {"description": "Storage payload"}}}},
+        "/api/models/delete": {"post": {"summary": "Delete a model storage group (downloaded again on next use)",
+                                        "operationId": "deleteModelGroup",
+                                        "responses": {"200": {"description": "Result"}}}},
+        "/api/system": {"get": {"summary": "System information", "operationId": "getSystem",
+                                "responses": {"200": {"description": "System info"}}}},
+        "/api/nsfw/status": {"get": {"summary": "NSFW password configured / session unlocked",
+                                     "operationId": "getNsfwStatus",
+                                     "responses": {"200": {"description": "NSFW status"}}}},
+        "/api/nsfw/reveal": {"post": {"summary": "Temporarily reveal one NSFW image (password-gated when configured)",
+                                      "operationId": "revealNsfw",
+                                      "responses": {"200": {"description": "Image bytes"},
+                                                    "401": {"description": "Password required/invalid"}}}},
+        "/api/nsfw/unlock": {"post": {"summary": "Unlock NSFW gallery for this session",
+                                      "operationId": "unlockNsfw",
+                                      "responses": {"200": {"description": "Result"}}}},
+        "/api/nsfw/lock": {"post": {"summary": "Lock NSFW gallery for this session",
+                                    "operationId": "lockNsfw",
+                                    "responses": {"200": {"description": "Result"}}}},
+        "/api/reset": {"post": {"summary": "Reset job state (not while running)",
+                                "operationId": "resetJob",
+                                "responses": {"200": {"description": "Result"},
+                                              "409": {"description": "A generation is running"}}}},
+        "/outputs/{name}": {"get": {"summary": "Generated image file", "operationId": "getOutput",
+                                    "parameters": [{"name": "name", "in": "path", "required": True, "schema": {"type": "string"}}],
+                                    "responses": {"200": {"description": "Image bytes"}}}},
+        "/source-assets/{id}": {"get": {"summary": "Uploaded asset file", "operationId": "getAssetFile",
+                                        "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}],
+                                        "responses": {"200": {"description": "File bytes"}}}},
+        "/thumbnails/{name}": {"get": {"summary": "Cached gallery thumbnail", "operationId": "getThumbnail",
+                                       "parameters": [{"name": "name", "in": "path", "required": True, "schema": {"type": "string"}}],
+                                       "responses": {"200": {"description": "Image bytes"}}}},
+        "/downloads/{name}": {"get": {"summary": "Download an image (records an authorized download)",
+                                      "operationId": "downloadImage",
+                                      "parameters": [{"name": "name", "in": "path", "required": True, "schema": {"type": "string"}}],
+                                      "responses": {"200": {"description": "Image bytes"}}}},
+    },
+    "components": {"schemas": {
+        "RunIdRequest": {
+            "type": "object", "required": ["run_id"],
+            "properties": {"run_id": {"type": "string", "format": "uuid"}},
+        },
+        "GenerateRequest": {
+            "type": "object", "required": ["model", "prompt"],
+            "properties": {
+                "model": {"type": "string", "description": "Model id from GET /api/models"},
+                "prompt": {"type": "string"},
+                "neg": {"type": "string", "description": "Negative prompt (models that support it)"},
+                "w": {"type": "integer", "minimum": 256, "maximum": 2048},
+                "h": {"type": "integer", "minimum": 256, "maximum": 2048},
+                "steps": {"type": "integer"},
+                "seed": {"type": "integer", "description": "Omit or negative/blank for random"},
+                "cfg": {"type": "number"},
+                "image_strength": {"type": "number", "minimum": 0, "maximum": 1},
+                "offload": {"type": "boolean"},
+                "extra": {"type": "string", "description": "Extra runner arguments"},
+                "collection": {"type": "string"},
+                "hf_token": {"type": "string"},
+                "images": {"type": "array", "items": {"type": "string"},
+                           "description": "Reference images as data URLs (data:image/png;base64,...)"},
+                "source_images": {"type": "array", "items": {"type": "string"}},
+                "source_image_names": {"type": "array", "items": {"type": "string"}},
+                "source_asset_ids": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    }},
+}
+
+
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -2103,11 +2847,11 @@ PAGE = r"""<!doctype html>
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
  header{display:flex;align-items:baseline;gap:14px;padding:16px 24px;border-bottom:1px solid var(--line)}
     #generation-modal{width:min(1120px,calc(100vw - 36px));max-width:none;max-height:92vh;height:min(92vh,920px);padding:0;overflow:hidden;border:1px solid var(--line);border-radius:22px;background:var(--bg);color:var(--text)}
-   #generation-modal:not(.is-generating):not(.is-complete):not(.has-run-details){width:min(520px,calc(100vw - 36px));height:auto;max-height:92vh}
+   #generation-modal:not(.is-generating):not(.is-complete):not(.has-run-details){width:min(520px,calc(100vw - 36px));height:fit-content;max-height:92vh}
    #generation-modal:not(.is-generating):not(.is-complete):not(.has-run-details) .generation-dialog-shell{height:auto;max-height:92vh}
    #generation-modal:not(.is-generating):not(.is-complete):not(.has-run-details) #generation-main{grid-template-columns:minmax(0,1fr)}
    #generation-modal:not(.is-generating):not(.is-complete):not(.has-run-details) #generation-result{display:none}
-    #generation-modal.is-generating{height:auto;min-height:0;max-height:90vh}
+    #generation-modal.is-generating{height:fit-content;min-height:0;max-height:90vh}
     #generation-modal.is-generating .generation-dialog-shell{height:auto;overflow:visible}
     #generation-modal.is-generating #generation-main{display:none}
     #generation-modal.is-generating #generation-running{display:flex}
@@ -2120,6 +2864,12 @@ body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-syste
     #generation-modal.is-generating.show-details #track,
     #generation-modal.is-generating.show-details #ptext{display:none!important}
     #generation-modal.is-generating.show-details #generation-running{position:sticky;top:72px;z-index:2;border-bottom:1px solid var(--line);background:var(--bg)}
+     #generation-modal.is-generating.show-form{height:min(92vh,920px);max-height:92vh}
+     #generation-modal.is-generating.show-form .generation-dialog-shell{height:100%;overflow:auto}
+     #generation-modal.is-generating.show-form #generation-main{display:grid;grid-template-columns:minmax(0,640px);justify-content:center;padding:12px 20px 24px}
+     #generation-modal.is-generating.show-form #generation-result{display:none!important}
+     #generation-modal.is-generating.show-form #generation-running{position:sticky;top:72px;z-index:2;border-bottom:1px solid var(--line);background:var(--bg)}
+     #generation-modal.is-generating.show-form #stop{display:none}
     #generation-modal.is-complete #generation-main{display:block;padding:18px 20px 24px}
     #generation-modal.is-complete #generation-panel{display:none}
     #generation-modal.is-complete #generation-result{display:flex;flex-direction:column;gap:14px}
@@ -2146,6 +2896,31 @@ body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 -apple-syste
      #generation-running-actions button{display:inline-flex;align-items:center;justify-content:center;min-height:42px;line-height:1.2}
      #generation-running-cancel{flex:none;border-color:var(--bad);color:var(--bad);font-weight:650}
      #generation-details-toggle{gap:7px}
+     #generation-new-toggle{gap:7px}
+     #generation-new-toggle[aria-pressed="true"]{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,var(--panel));color:var(--accent)}
+    #generation-queue{padding:2px 20px 14px}
+    #generation-queue.is-standalone{padding-top:12px}
+    #generation-queue-title{font-size:12px;font-weight:650;color:var(--muted);margin-bottom:6px}
+    #generation-queue-list{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;max-height:168px;overflow-y:auto}
+    .generation-queue-row{display:flex;align-items:center;gap:9px;min-width:0;padding:7px 9px;border:1px solid var(--line);border-radius:10px;background:color-mix(in srgb,var(--panel) 72%,transparent)}
+    .generation-queue-row.is-failed{border-color:color-mix(in srgb,var(--bad) 45%,var(--line))}
+    .generation-queue-row.is-cancelled{opacity:.75}
+    .generation-queue-pos{flex:none;min-width:20px;text-align:center;font-weight:700;font-size:12px;color:var(--muted)}
+    .generation-queue-main{flex:1;min-width:0}
+    .generation-queue-name{display:block;font-size:12px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .generation-queue-meta{display:block;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .generation-queue-actions{display:flex;flex:none;gap:4px}
+    .generation-queue-actions button{display:grid;place-items:center;width:32px;height:32px;padding:0}
+    .generation-queue-actions .ui-icon{width:15px;height:15px}
+    .generation-queue-actions button[disabled]{opacity:.4;cursor:default}
+    .failed-generations-open{display:inline-flex;align-items:center;gap:7px;margin:0 0 10px;padding:6px 9px;font-size:12px}
+    .failed-generations-open .ui-icon{width:15px;height:15px}
+    #failed-generations-modal{width:min(680px,calc(100vw - 32px));max-height:82vh;overflow:auto}
+    .failed-generations-note{color:var(--muted);font-size:12px;margin:0 0 4px}
+    #failed-generations-list{display:grid;gap:6px;margin-top:10px}
+    .failed-gen-load{flex:1;min-width:0;background:none;border:0;padding:0;color:inherit;text-align:left;cursor:pointer}
+    .failed-gen-load:disabled{cursor:default;opacity:.65}
+    #failed-generations-status{min-height:16px;margin:10px 0 0;color:var(--muted);font-size:12px}
     #generation-details-toggle .ui-icon{transition:transform .15s ease}
     #generation-modal.show-details #generation-details-toggle .ui-icon{transform:rotate(180deg)}
     #generation-running[hidden]{display:none!important}
@@ -2197,7 +2972,7 @@ h1{font-size:18px;margin:0}h2{font-size:15px;margin:28px 24px 10px;color:var(--m
      #model-search{position:sticky;top:0;z-index:2;margin:0 0 8px;background:var(--bg)}
     #model-options{display:grid;gap:4px}
     #model-options[hidden],#model-search[hidden]{display:none!important}
-   .model-option-row{display:grid;grid-template-columns:minmax(0,1fr) 36px;align-items:stretch;gap:5px}
+   .model-option-row{display:grid;grid-template-columns:minmax(0,1fr) 36px 36px;align-items:stretch;gap:5px}
     .model-choice{display:grid;grid-template-columns:minmax(0,1fr);align-items:start;justify-content:stretch;gap:7px;min-width:0;padding:9px 10px;text-align:left}
    .model-choice[aria-selected="true"]{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,var(--panel))}
    .model-choice-main{display:grid;gap:3px;min-width:0}
@@ -2210,8 +2985,15 @@ h1{font-size:18px;margin:0}h2{font-size:15px;margin:28px 24px 10px;color:var(--m
    .model-tag.warning{border-color:#d5a12e;background:#fff3cd;color:#765400}
    :root[data-theme="dark"] .model-tag.warning{background:#493a13;color:#ffe08a}
    .model-tag.edit{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));color:var(--accent)}
-   .model-option-info{display:grid;place-items:center;width:36px;padding:0}
-   .model-option-info .ui-icon{width:16px;height:16px}
+   .model-option-info,.model-option-hide{display:grid;place-items:center;width:36px;padding:0}
+   .model-option-info .ui-icon,.model-option-hide .ui-icon{width:16px;height:16px}
+   .model-option-hide[disabled]{opacity:.5;cursor:wait}
+   #model-visibility-list{display:grid;gap:4px;margin:10px 0}
+   .model-visibility-row{display:flex;align-items:center;gap:9px;margin:0;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--panel);cursor:pointer;color:var(--text)}
+   .model-visibility-row input{flex:none;width:18px;min-width:18px;height:18px;margin:0;padding:0;accent-color:var(--accent)}
+   .model-visibility-name{font-weight:600;font-size:13px}
+   .model-visibility-meta{color:var(--muted);font-size:11px}
+   #model-visibility-status{min-height:16px;margin:6px 0 0;color:var(--muted);font-size:12px}
    #model-picker-empty{padding:12px;color:var(--muted);font-size:12px;text-align:center}
    #model-picker-status{min-height:16px;margin:-10px 0 12px;color:var(--muted);font-size:11px}
    #model-details-panel{padding:4px 2px}
@@ -2345,6 +3127,16 @@ label{display:block;font-size:13px;color:var(--muted);margin:0 0 12px}
       #generation-modal.is-generating:not(.show-details) .generation-dialog-shell{
         height:auto;max-height:90vh;max-height:90dvh;overflow-y:auto
       }
+      #generation-modal.is-generating.show-form{
+        inset:0;top:0;bottom:0;left:0;right:0;margin:0;width:100vw;height:100vh;height:100dvh;min-height:0;
+        max-width:none;max-height:100vh;max-height:100dvh;overflow:hidden;
+        border:0;border-radius:0
+      }
+      #generation-modal.is-generating.show-form .generation-dialog-shell{
+        height:100%;max-height:100vh;max-height:100dvh;overflow-y:auto
+      }
+      #generation-modal.is-generating.show-form #generation-running{top:76px}
+      #generation-queue{padding-left:12px;padding-right:12px}
       #generation-modal .generation-dialog-header{top:0;padding-top:max(8px,env(safe-area-inset-top))}
       #model-picker-modal{position:fixed;inset:0;margin:0;width:100vw;height:100vh;height:100dvh;max-width:none;max-height:100vh;max-height:100dvh;padding:0;overflow:hidden;border:0;border-radius:0;--dialog-offset:100%;--dialog-scale:1}
       .model-picker-dialog-shell{display:flex;flex-direction:column;width:100%;height:100%;padding:max(8px,env(safe-area-inset-top)) 14px max(12px,env(safe-area-inset-bottom));overflow:hidden}
@@ -2742,6 +3534,7 @@ button:disabled{opacity:.45;cursor:default}
   #avg{font-size:13px;color:var(--muted)}
      #stats-button.header-icon-button,#config-button.header-icon-button,#shortcuts-button.header-icon-button{display:grid;width:36px;height:36px;padding:0;place-items:center;border-radius:50%}
      #stats-button.header-icon-button .ui-icon,#config-button.header-icon-button .ui-icon,#shortcuts-button.header-icon-button .ui-icon{width:19px;height:19px}
+ #api-docs-link{display:grid;width:36px;height:36px;padding:0;place-items:center;border:1px solid var(--line);border-radius:50%;background:var(--panel)}
  #stats-modal{max-width:min(620px,calc(100vw - 32px))}
  .stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-bottom:16px}
  .stat{background:var(--code);border-radius:8px;padding:10px}
@@ -2795,9 +3588,11 @@ button:disabled{opacity:.45;cursor:default}
          #generation-modal.is-generating #generation-running-label{flex:1 1 auto;min-width:0}
         #generation-running-label{font-size:14px}
         #generation-running-actions{
-          display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch;
+          display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:stretch;
            width:100%;gap:8px;margin-top:2px
          }
+         #generation-new-toggle span{display:none}
+         #generation-running-actions #generation-running-cancel{white-space:normal;font-size:12px;padding-left:6px;padding-right:6px}
          #generation-running-actions button{
            flex:none;min-width:0;min-height:46px;padding:8px 10px;font-size:13px;white-space:nowrap
         }
@@ -2872,6 +3667,7 @@ button:disabled{opacity:.45;cursor:default}
   <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/>
   <circle cx="12" cy="12" r="3"/>
  </symbol>
+ <symbol id="lucide-eye-off" viewBox="0 0 24 24"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><path d="m3 3 18 18"/></symbol>
  <symbol id="lucide-x" viewBox="0 0 24 24"><path d="m18 6-12 12"/><path d="m6 6 12 12"/></symbol>
  <symbol id="lucide-circle-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.82 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></symbol>
  <symbol id="lucide-settings" viewBox="0 0 24 24"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/></symbol>
@@ -2883,6 +3679,10 @@ button:disabled{opacity:.45;cursor:default}
  <symbol id="lucide-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
  <symbol id="lucide-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
  <symbol id="lucide-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+ <symbol id="lucide-arrow-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></symbol>
+ <symbol id="lucide-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></symbol>
+ <symbol id="lucide-refresh-cw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+ <symbol id="lucide-gauge" viewBox="0 0 24 24"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></symbol>
   <symbol id="lucide-star" viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9L12 3Z"/></symbol>
   <symbol id="lucide-heart" viewBox="0 0 24 24"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78Z"/></symbol>
  <symbol id="lucide-layout-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
@@ -2894,8 +3694,9 @@ button:disabled{opacity:.45;cursor:default}
   <symbol id="lucide-clipboard-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></symbol>
   <symbol id="lucide-chart-column-increasing" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></symbol>
   <symbol id="lucide-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></symbol>
+ <symbol id="lucide-book-open" viewBox="0 0 24 24"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3H3z"/></symbol>
 </svg>
-  <header><h1>Local Image Studio</h1><button id="state" type="button" aria-controls="generation-modal" aria-haspopup="dialog" aria-label="Open generation form">idle</button><div class="header-actions"><span id="avg"></span><button id="stats-button" class="header-icon-button" type="button" aria-label="Statistics" title="Statistics"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-chart-column-increasing"/></svg></button><button id="shortcuts-button" class="header-icon-button" type="button" aria-label="Keyboard shortcuts" title="Keyboard shortcuts"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-keyboard"/></svg></button><button id="config-button" class="header-icon-button" type="button" aria-label="Configuration" title="Configuration"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-settings"/></svg></button></div></header>
+  <header><h1>Local Image Studio</h1><button id="state" type="button" aria-controls="generation-modal" aria-haspopup="dialog" aria-label="Open generation form">idle</button><div class="header-actions"><span id="avg"></span><button id="stats-button" class="header-icon-button" type="button" aria-label="Statistics" title="Statistics"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-chart-column-increasing"/></svg></button><button id="shortcuts-button" class="header-icon-button" type="button" aria-label="Keyboard shortcuts" title="Keyboard shortcuts"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-keyboard"/></svg></button><button id="config-button" class="header-icon-button" type="button" aria-label="Configuration" title="Configuration"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-settings"/></svg></button><a id="api-docs-link" class="header-icon-button" href="/api/docs" aria-label="API documentation" title="API documentation"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-book-open"/></svg></a></div></header>
 <dialog id="generation-modal" aria-labelledby="generation-title">
   <div class="generation-dialog-shell">
   <div class="generation-dialog-header"><span class="sheet-handle" aria-hidden="true"></span><button id="generation-close" type="button" aria-label="Close generation" title="Close"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-x"/></svg></button><h2 id="generation-title">Generate image</h2></div>
@@ -2910,13 +3711,19 @@ button:disabled{opacity:.45;cursor:default}
    </div>
     <div id="generation-running-actions">
        <button id="generation-details-toggle" type="button" aria-label="Show generation details" aria-expanded="false" aria-controls="generation-result"><span>Details</span><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-chevron-down"/></svg></button>
-      <button id="generation-running-cancel" type="button">Cancel generation</button>
+      <button id="generation-new-toggle" type="button" aria-label="Write another generation" aria-expanded="false" aria-pressed="false" aria-controls="generation-main"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-plus"/></svg><span>New generation</span></button>
+       <button id="generation-running-cancel" type="button">Cancel generation</button>
     </div>
  </div>
+   <div id="generation-queue" hidden>
+     <div id="generation-queue-title">Up next</div>
+     <div id="generation-queue-list"></div>
+   </div>
  <main id="generation-main">
 <section id="generation-panel" class="panel">
    <div class="model-field-label"><span class="field-title">Model<button class="info-button" type="button" data-info="model" aria-label="About model selection"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-circle-help"/></svg></button></span></div><select id="model" hidden tabindex="-1" aria-hidden="true"></select><div id="model-picker" class="model-picker"><button id="model-picker-trigger" type="button" aria-haspopup="listbox" aria-expanded="false" aria-controls="model-picker-popup"><span id="model-picker-current">Choose a model</span><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-chevron-down"/></svg></button><div id="model-picker-popup" hidden><div id="model-family-filters" role="group" aria-label="Filter models by family"></div><button id="model-search-toggle" type="button" aria-expanded="false" aria-controls="model-search"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-search"/></svg><span>Search models</span></button><input id="model-search" type="search" placeholder="Search models…" aria-label="Search models" hidden><div id="model-options" role="listbox" aria-label="Available image models"></div><section id="model-details-panel" hidden aria-labelledby="model-details-title"><button id="model-details-back" class="model-details-back" type="button"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-chevron-left"/></svg><span>Back to models</span></button><h3 id="model-details-title"></h3><div id="model-details-content"></div><div id="model-detail-links"></div></section></div></div>
   <p id="model-picker-status" role="status" aria-live="polite"></p>
+   <button id="failed-generations-open" class="failed-generations-open" type="button"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-history"/></svg><span>Failed generations</span></button>
   <div id="warn"></div>
   <div id="editwrap" style="display:none"><div class="reference-heading"><span class="field-title"><span id="reference-label">Reference images</span><button class="info-button" type="button" data-info="image" aria-label="About Reference images"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-circle-help"/></svg></button></span><span id="image-count">0/20</span></div><button id="add-images" type="button" aria-label="Add reference images"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-plus"/></svg><span>Add</span></button><small id="image-limit-note" style="display:block">Optional for Qwen; required for mflux editing. Up to 20 images, 20 MB combined.</small><small id="edit-draft-status" role="status"></small><div id="selected-images"></div></div>
   <label><span class="field-title">Prompt<button class="info-button" type="button" data-info="prompt" aria-label="About Prompt"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-circle-help"/></svg></button></span><textarea id="prompt" rows="6" placeholder="What do you want to see?"></textarea></label>
@@ -2998,6 +3805,7 @@ button:disabled{opacity:.45;cursor:default}
    </div>
  </dialog>
  <dialog id="error-dialog" aria-labelledby="error-title"><button class="modal-close-icon" type="button" data-close-dialog aria-label="Close error message" title="Close"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-x"/></svg></button><h2 id="error-title">Something went wrong</h2><p id="error-message"></p><div id="error-actions"><span id="error-copy-status" role="status" aria-live="polite"></span><button id="error-copy" type="button" aria-label="Copy error details" title="Copy error details"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-clipboard-copy"/></svg></button><button id="error-close" type="button" class="primary">OK</button></div></dialog>
+<dialog id="failed-generations-modal" aria-labelledby="failed-generations-title"><button id="failed-generations-close" class="modal-close-icon" type="button" aria-label="Close failed generations" title="Close"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-x"/></svg></button><h2 id="failed-generations-title">Failed generations</h2><p class="failed-generations-note">The latest failed generations. Click one to load it back into the generation form and edit it, retry it as-is, or retry it with lower memory load (smaller size, offload on when supported).</p><div id="failed-generations-list"></div><p id="failed-generations-status" role="status" aria-live="polite"></p></dialog>
 <dialog id="stats-modal" aria-labelledby="stats-title"><button id="stats-close" class="modal-close-icon" type="button" aria-label="Close statistics" title="Close"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-x"/></svg></button><h2 id="stats-title">Run statistics</h2><div id="stats-body"></div><section id="machine-stats"><h3>Machine</h3><p id="machine-loading">Loading machine information…</p><dl id="machine-values"></dl></section></dialog>
  <dialog id="config-modal" aria-labelledby="config-title">
   <div class="config-header">
@@ -3025,6 +3833,12 @@ button:disabled{opacity:.45;cursor:default}
      </section>
     </section>
     <section id="config-panel-models" class="config-panel" role="tabpanel" aria-labelledby="config-tab-models" hidden>
+      <section class="config-section" aria-labelledby="model-visibility-title">
+       <h3 id="model-visibility-title">Models shown in generation form</h3>
+       <p>Only checked models appear in the generation form model picker. You can also hide a model with the eye-off button in the picker. Changes save immediately and apply on this studio for everyone.</p>
+       <div id="model-visibility-list"></div>
+       <p id="model-visibility-status" role="status" aria-live="polite"></p>
+      </section>
      <section class="config-section" aria-labelledby="storage-summary">
        <div id="storage-heading-row"><h3 id="storage-summary">Models &amp; disk</h3><button id="copy-model-inventory" type="button" disabled><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-clipboard-copy"/></svg>Copy model list as Markdown</button></div>
        <p id="storage-note">Loading model storage…</p>
@@ -3419,9 +4233,48 @@ function modelPickerSorted(){
     .sort((a,b)=>(Number(b.model.total_uses)||0)-(Number(a.model.total_uses)||0)||a.index-b.index)
     .map(entry=>entry.model);
 }
+function visibleModels(){return models.filter(model=>model.visible!==false);}
+function ensureVisibleModelSelection(){
+  const current=models.find(model=>model.id===$('model').value);
+  if(current&&current.visible!==false)return;
+  const fallback=visibleModels().find(model=>model.available)||visibleModels()[0];
+  if(fallback){$('model').value=fallback.id;applyModel();}
+  else{$('model').value='';syncModelPickerSelection();}
+}
+async function setModelVisibility(model,visible){
+  const result=await api('/api/settings/models/visibility',{model_id:model.id,visible});
+  if(result.error)throw new Error(result.error);
+  model.visible=visible;
+  ensureVisibleModelSelection();
+  renderModelPicker($('model-search').value);
+  return result;
+}
+function renderModelVisibilitySettings(){
+  const host=$('model-visibility-list');if(!host)return;
+  const status=$('model-visibility-status');
+  host.replaceChildren();
+  for(const model of models){
+    const row=document.createElement('label');row.className='model-visibility-row';
+    const input=document.createElement('input');input.type='checkbox';input.checked=model.visible!==false;
+    input.setAttribute('aria-label','Show '+(model.display_name||model.label)+' in the generation form');
+    const name=document.createElement('span');name.className='model-visibility-name';name.textContent=model.display_name||model.label;
+    const meta=document.createElement('span');meta.className='model-visibility-meta';meta.textContent=(model.family||'Other')+(model.available?'':' · unavailable');
+    input.addEventListener('change',async()=>{
+      input.disabled=true;
+      try{
+        await setModelVisibility(model,input.checked);
+        if(status)status.textContent=(model.display_name||model.label)+(input.checked?' shown in the generation form.':' hidden from the generation form.');
+      }catch(error){
+        input.checked=model.visible!==false;
+        if(status)status.textContent=error.message||'Could not save model visibility.';
+      }finally{input.disabled=false;}
+    });
+    row.append(input,name,meta);host.appendChild(row);
+  }
+}
 function renderModelFamilyFilters(){
   const host=$('model-family-filters');
-  const families=['all',...new Set(models.map(model=>model.family||'Other').sort())];
+  const families=['all',...new Set(visibleModels().map(model=>model.family||'Other').sort())];
   host.replaceChildren();
   for(const family of families){
     const button=document.createElement('button');
@@ -3438,7 +4291,7 @@ function renderModelFamilyFilters(){
 function renderModelPicker(query=''){
   const host=$('model-options'),needle=query.trim().toLocaleLowerCase();
   renderModelFamilyFilters();
-  const ordered=modelPickerSorted().filter(model=>
+  const ordered=modelPickerSorted().filter(model=>model.visible!==false&&
     (selectedModelFamily==='all'||(model.family||'Other')===selectedModelFamily)&&
     [model.display_name,model.full_name,model.id,model.description,model.executor]
       .join(' ').toLocaleLowerCase().includes(needle));
@@ -3474,11 +4327,28 @@ function renderModelPicker(query=''){
     info.dataset.modelId=model.id;
     info.title='Model details';info.innerHTML=iconMarkup('circle-help');
      info.addEventListener('click',event=>{event.stopPropagation();openModelDetails(model);});
-    row.append(choice,info);host.appendChild(row);
+    const hide=document.createElement('button');hide.type='button';hide.className='model-option-hide';
+    hide.setAttribute('aria-label','Hide '+(model.display_name||model.label)+' from the generation form');
+    hide.title='Hide model';hide.innerHTML=iconMarkup('eye-off');
+    hide.addEventListener('click',async event=>{
+      event.stopPropagation();
+      hide.disabled=true;
+      try{
+        await setModelVisibility(model,false);
+        $('model-picker-status').textContent=(model.display_name||model.label)+' hidden. Re-enable it in Configuration → Models & disk.';
+      }catch(error){
+        hide.disabled=false;
+        $('model-picker-status').textContent=error.message||'Could not hide model.';
+      }
+    });
+    row.append(choice,info,hide);host.appendChild(row);
   }
   if(!ordered.length){
     const empty=document.createElement('div');empty.id='model-picker-empty';
-    empty.textContent='No models match your search.';host.appendChild(empty);
+    empty.textContent=visibleModels().length
+      ?'No models match your search.'
+      :'No models are selected to show. Enable models in Configuration → Models & disk.';
+    host.appendChild(empty);
   }
 }
 function syncModelPickerSelection(){
@@ -3736,6 +4606,8 @@ function setGenerationDetailsExpanded(expanded){
   toggle.setAttribute('aria-expanded',String(expanded));
   toggle.setAttribute('aria-label',expanded?'Hide generation details':'Show generation details');
   if(expanded){
+    modal.classList.remove('show-form');
+    syncGenerationNewToggle();
     $('generation-log-details').open=true;
   }
   requestAnimationFrame(()=>{
@@ -3774,7 +4646,7 @@ function openGenerationModal(showPreviousResult=false){
   openStudioModal(modal);
   $('generation-close').focus({preventScroll:true});
   syncGenerationControls();
-  if(latestJobStatus?.state==='running'&&!isMobileViewport())
+  if(latestJobStatus?.state==='running'&&!isMobileViewport()&&!modal.classList.contains('show-form'))
     setGenerationDetailsExpanded(true);
 }
 function updateGenerationKeyboardLayout(){
@@ -3823,11 +4695,12 @@ $('generation-modal').addEventListener('close',()=>{
 });
 function resetCompletedGenerationView(){
   const modal=$('generation-modal'),toggle=$('generation-details-toggle');
-  modal.classList.remove('is-complete','show-details','has-run-details');
+  modal.classList.remove('is-complete','show-details','has-run-details','show-form');
   $('generation-title').textContent='Generate image';
   $('state').setAttribute('aria-label','Open generation form. Last generation completed');
   toggle.setAttribute('aria-expanded','false');
   toggle.setAttribute('aria-label','Show generation details');
+  syncGenerationNewToggle();
   snapshotObjectUrls.forEach(url=>URL.revokeObjectURL(url));snapshotObjectUrls=[];
   $('snapshot').style.display='none';
   $('snapshot').dataset.runId='';
@@ -3851,16 +4724,240 @@ function setGenerationExpanded(expanded,scroll=false){
     if(scroll)$('generation-modal').scrollTo({top:0,behavior:'smooth'});
   }else closeGenerationModal();
 }
+let latestQueue=[],queueSignature='',seenCompletedRunId=null;
+function syncGenerationNewToggle(){
+  const modal=$('generation-modal'),toggle=$('generation-new-toggle');
+  if(!modal||!toggle)return;
+  const showForm=modal.classList.contains('show-form');
+  toggle.setAttribute('aria-expanded',String(showForm));
+  toggle.setAttribute('aria-pressed',String(showForm));
+  toggle.setAttribute('aria-label',showForm?'Hide generation form':'Write another generation');
+  const label=toggle.querySelector('span');
+  if(label)label.textContent=showForm?'Hide form':'New generation';
+}
+function queueItemName(item){
+  const snap=item.snapshot||item;
+  return snap.model_label||item.model_label||snap.model||item.model||'Generation';
+}
+function renderQueue(s){
+  latestQueue=s&&Array.isArray(s.queue)?s.queue:[];
+  const container=$('generation-queue'),list=$('generation-queue-list');
+  if(!container||!list)return;
+  container.hidden=!latestQueue.length;
+  container.classList.toggle('is-standalone',!s||s.state!=='running');
+  const queuedTotal=latestQueue.filter(item=>(item.state||'queued')==='queued').length;
+  const title=$('generation-queue-title');
+  if(title)title.textContent=queuedTotal?'Up next':'Failed / cancelled';
+  const signature=latestQueue.map(item=>item.run_id+':'+(item.state||'queued')).join('|');
+  if(signature===queueSignature)return;
+  queueSignature=signature;
+  list.replaceChildren();
+  let queuedIndex=0;
+  latestQueue.forEach(item=>{
+    const state=item.state==='failed'||item.state==='cancelled'?item.state:'queued';
+    const isQueued=state==='queued';
+    const myQueuedIndex=isQueued?queuedIndex++:-1;
+    const snap=item.snapshot||item;
+    const name=queueItemName(item);
+    const row=document.createElement('div');
+    row.className='generation-queue-row'+(isQueued?'':' is-'+state);
+    const pos=document.createElement('span');pos.className='generation-queue-pos';
+    pos.textContent=isQueued?String(myQueuedIndex+1):(state==='failed'?'!':'–');
+    const main=document.createElement('span');main.className='generation-queue-main';
+    const nameEl=document.createElement('span');nameEl.className='generation-queue-name';nameEl.textContent=name;
+    const promptText=String(snap.prompt||item.prompt||'').replace(/\s+/g,' ').trim();
+    const dims=(snap.w||item.w)&& (snap.h||item.h)?' · '+snap.w+'×'+snap.h:'';
+    const meta=document.createElement('span');meta.className='generation-queue-meta';
+    const prefix=state==='failed'?'Failed · ':state==='cancelled'?'Cancelled · ':'';
+    meta.textContent=prefix+(promptText?promptText.slice(0,70):'No prompt preview')+dims;
+    meta.title=promptText;
+    main.append(nameEl,meta);
+    const actions=document.createElement('span');actions.className='generation-queue-actions';
+    const makeButton=(action,icon,label,disabled)=>{
+      const button=document.createElement('button');button.type='button';
+      button.dataset.action=action;button.dataset.runId=item.run_id;
+      button.setAttribute('aria-label',label);button.title=label;button.disabled=!!disabled;
+      button.innerHTML=iconMarkup(icon);return button;
+    };
+    if(isQueued){
+      actions.append(
+        makeButton('up','arrow-up','Move '+name+' earlier in the queue',myQueuedIndex===0),
+        makeButton('down','arrow-down','Move '+name+' later in the queue',myQueuedIndex===queuedTotal-1),
+        makeButton('cancel','x','Cancel queued generation '+name,false),
+      );
+    }else{
+      actions.append(
+        makeButton('retry-lite','gauge','Retry '+name+' with lower memory load',false),
+        makeButton('retry','refresh-cw','Retry '+name,false),
+        makeButton('dismiss','x','Remove '+name+' from the list',false),
+      );
+    }
+    row.append(pos,main,actions);list.appendChild(row);
+  });
+}
+$('generation-queue-list').addEventListener('click',async event=>{
+  const button=event.target.closest('button[data-action]');
+  if(!button||button.disabled)return;
+  const runId=button.dataset.runId,action=button.dataset.action;
+  button.disabled=true;
+  try{
+    if(action==='cancel'){
+      const result=await api('/api/queue/cancel',{run_id:runId});
+      if(result.error)throw new Error(result.error);
+    }else if(action==='retry'){
+      const result=await api('/api/queue/retry',{run_id:runId});
+      if(result.error)throw new Error(result.error);
+    }else if(action==='retry-lite'){
+      const result=await api('/api/queue/retry',{run_id:runId,lite:true});
+      if(result.error)throw new Error(result.error);
+      $('model-picker-status').textContent='Retrying with lower memory load — added to the generation queue.';
+    }else if(action==='dismiss'){
+      const result=await api('/api/queue/dismiss',{run_id:runId});
+      if(result.error)throw new Error(result.error);
+    }else{
+      const ids=latestQueue.filter(item=>(item.state||'queued')==='queued').map(item=>item.run_id);
+      const index=ids.indexOf(runId);
+      const swap=action==='up'?index-1:index+1;
+      if(index<0||swap<0||swap>=ids.length)return;
+      [ids[index],ids[swap]]=[ids[swap],ids[index]];
+      const result=await api('/api/queue/reorder',{run_ids:ids});
+      if(result.error)throw new Error(result.error);
+    }
+    poll();
+  }catch(error){
+    showErrorAlert(error.message||'Could not update the generation queue','Generation queue');
+    poll();
+  }
+});
+let failedGenerations=[];
+function renderFailedGenerations(){
+  const list=$('failed-generations-list');if(!list)return;
+  list.replaceChildren();
+  for(const item of failedGenerations){
+    const snap=item.snapshot||{};
+    const name=item.model_label||snap.model_label||item.model||'Generation';
+    const row=document.createElement('div');row.className='generation-queue-row is-failed failed-gen-row';
+    const loadBtn=document.createElement('button');loadBtn.type='button';loadBtn.className='failed-gen-load';
+    loadBtn.dataset.action='load';loadBtn.dataset.runId=item.run_id;loadBtn.disabled=!item.has_payload;
+    loadBtn.setAttribute('aria-label',item.has_payload?('Load failed generation '+name+' into the generation form'):'No saved details for this generation');
+    const nameEl=document.createElement('span');nameEl.className='generation-queue-name';nameEl.textContent=name;
+    const when=item.ended_at?new Date(item.ended_at*1000).toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
+    const promptText=String(snap.prompt||item.prompt||'').replace(/\s+/g,' ').trim();
+    const dims=(item.w||snap.w)&&(item.h||snap.h)?String(item.w||snap.w)+'×'+String(item.h||snap.h):'';
+    const meta=document.createElement('span');meta.className='generation-queue-meta';
+    meta.textContent=[when,item.duration_seconds?duration(item.duration_seconds):'',dims,promptText?promptText.slice(0,60):(item.has_payload?'No prompt preview':'No saved details')].filter(Boolean).join(' · ');
+    loadBtn.append(nameEl,meta);
+    const actions=document.createElement('span');actions.className='generation-queue-actions';
+    const makeButton=(action,icon,label,disabled)=>{
+      const button=document.createElement('button');button.type='button';
+      button.dataset.action=action;button.dataset.runId=item.run_id;
+      button.setAttribute('aria-label',label);button.title=label;button.disabled=!!disabled;
+      button.innerHTML=iconMarkup(icon);return button;
+    };
+    actions.append(
+      makeButton('retry-lite','gauge','Retry '+name+' with lower memory load',!item.has_payload),
+      makeButton('retry','refresh-cw','Retry '+name,!item.has_payload),
+      makeButton('dismiss','x','Remove '+name+' from the failed generations list',false),
+    );
+    row.append(loadBtn,actions);list.appendChild(row);
+  }
+}
+async function refreshFailedGenerations(){
+  const status=$('failed-generations-status');
+  failedGenerations=await api('/api/failed-generations?limit=100');
+  if(!Array.isArray(failedGenerations))throw new Error('Could not load failed generations.');
+  renderFailedGenerations();
+  if(status)status.textContent=failedGenerations.length
+    ?failedGenerations.length+' failed generation'+(failedGenerations.length===1?'':'s')+' — click one to load it into the form.'
+    :'No failed generations recorded.';
+}
+function openFailedGenerations(){
+  openStudioModal($('failed-generations-modal'));
+  $('failed-generations-status').textContent='Loading failed generations…';
+  refreshFailedGenerations().catch(()=>{$('failed-generations-status').textContent='Could not load failed generations.';});
+}
+async function loadFailedGeneration(item){
+  if(!item||!item.has_payload)return;
+  const snap=item.snapshot||{};
+  closeStudioModal($('failed-generations-modal'));
+  const modal=$('generation-modal');
+  openGenerationModal();
+  setGenerationDetailsExpanded(false);
+  if(latestJobStatus?.state==='running'){modal.classList.add('show-form');syncGenerationNewToggle();}
+  const modelId=snap.model||item.model;
+  if(modelId&&models.some(model=>model.id===modelId)){$('model').value=modelId;applyModel();}
+  if(snap.w)$('w').value=String(snap.w);
+  if(snap.h)$('h').value=String(snap.h);
+  syncRatioControlsFromDimensions(true);
+  $('steps').value=snap.steps===null||snap.steps===undefined?'':String(snap.steps);
+  $('seed').value=snap.seed===null||snap.seed===undefined?'':String(snap.seed);
+  $('cfg').value=snap.cfg===null||snap.cfg===undefined?'':String(snap.cfg);
+  syncCfgControls('cfg');
+  $('neg').value=snap.neg||'';
+  $('extra').value=snap.extra||'';
+  if(snap.image_strength!==null&&snap.image_strength!==undefined)$('image-strength').value=String(snap.image_strength);
+  if(snap.offload!==null&&snap.offload!==undefined)$('offload').checked=Boolean(snap.offload);
+  $('prompt').value=snap.prompt||'';
+  $('generation-collection').value=snap.collection||'';
+  renderGenerationCollectionSelection();
+  editFiles=[];
+  const refs=Array.isArray(snap.references)?snap.references:[];
+  const sourceImages=Array.isArray(item.source_images)?item.source_images:[];
+  for(let index=0;index<refs.length;index++){
+    if(!refs[index]||!refs[index].url)continue;
+    try{
+      const response=await fetch(refs[index].url);
+      if(!response.ok)continue;
+      const blob=await response.blob();
+      const file=new File([blob],refs[index].name||('reference-'+(index+1)),{type:blob.type||'image/png'});
+      if(sourceImages[index])file.gallerySourceName=sourceImages[index];
+      editFiles.push(file);
+    }catch{}
+  }
+  renderEditFiles();
+  saveFormState();void saveEditDraft();
+  $('model-picker-status').textContent='Loaded failed generation — edit it and press Generate to retry.';
+  $('warn').textContent='';
+  if(!isMobileViewport())$('prompt').focus({preventScroll:true});
+}
+$('failed-generations-open').addEventListener('click',openFailedGenerations);
+$('failed-generations-close').addEventListener('click',()=>closeStudioModal($('failed-generations-modal')));
+$('failed-generations-modal').addEventListener('click',event=>{
+  if(event.target===$('failed-generations-modal'))closeStudioModal($('failed-generations-modal'));
+});
+$('failed-generations-list').addEventListener('click',async event=>{
+  const button=event.target.closest('button[data-action]');
+  if(!button||button.disabled)return;
+  const item=failedGenerations.find(entry=>entry.run_id===button.dataset.runId);
+  if(!item)return;
+  const action=button.dataset.action;
+  if(action==='load'){loadFailedGeneration(item);return;}
+  button.disabled=true;
+  try{
+    let result;
+    if(action==='retry')result=await api('/api/queue/retry',{run_id:item.run_id});
+    else if(action==='retry-lite')result=await api('/api/queue/retry',{run_id:item.run_id,lite:true});
+    else if(action==='dismiss')result=await api('/api/queue/dismiss',{run_id:item.run_id});
+    else return;
+    if(result.error)throw new Error(result.error);
+    await refreshFailedGenerations();
+    poll();
+  }catch(error){
+    showErrorAlert(error.message||'Could not update the failed generation','Failed generation');
+    button.disabled=false;
+  }
+});
 function syncMiniAppGenerationStatus(){
   const status=$('mini-app-generation-status'),progress=$('mini-app-generation-progress');
   const fill=$('mini-app-generation-progress-fill'),s=latestJobStatus;
   const running=s&&s.state==='running';
+  const queued=s&&Array.isArray(s.queue)?s.queue.filter(item=>(item.state||'queued')==='queued').length:0;
   const launcher=$('prompt-vault-open');
   const compact=$('generation-modal');
   const compactView=$('generation-running');
   compact.classList.toggle('is-generating',!!running);
   compactView.setAttribute('aria-hidden',String(!running));
-  status.hidden=!running;
+  status.hidden=!running&&!queued;
   progress.hidden=!running;
   const cancelButton=$('generation-running-cancel');
   cancelButton.disabled=!running||cancelRequested;
@@ -3868,8 +4965,14 @@ function syncMiniAppGenerationStatus(){
   launcher.classList.toggle('is-running',!!running);
   launcher.classList.toggle('is-indeterminate',!!running&&!(s.progress&&Number(s.progress.total)>0));
   if(!running){
-    launcher.setAttribute('aria-label','Open mini apps');
-    launcher.title='Mini apps';
+    if(queued){
+      status.textContent=queued+' generation'+(queued===1?'':'s')+' waiting in queue';
+      launcher.setAttribute('aria-label','Open mini apps. '+queued+' generation'+(queued===1?'':'s')+' waiting in queue');
+      launcher.title=queued+' waiting';
+    }else{
+      launcher.setAttribute('aria-label','Open mini apps');
+      launcher.title='Mini apps';
+    }
     return;
   }
   const p=s.progress;
@@ -3882,7 +4985,7 @@ function syncMiniAppGenerationStatus(){
   progress.setAttribute('aria-label',status.textContent);
   $('generation-running-label').textContent='Generation in progress';
   $('generation-running-elapsed').textContent='Generating · '+duration(s.elapsed||0);
-  $('generation-running-detail').textContent=status.textContent;
+  $('generation-running-detail').textContent=status.textContent+(queued?' · '+queued+' waiting in queue':'');
   const track=$('generation-running-track'),compactFill=$('generation-running-fill');
   track.classList.toggle('is-indeterminate',ratio===null);
   compactFill.style.width=ratio===null?'35%':(ratio*100)+'%';
@@ -3890,8 +4993,8 @@ function syncMiniAppGenerationStatus(){
   else track.removeAttribute('aria-valuenow');
   const ring=launcher.querySelector('.ring-value');
   ring.style.strokeDashoffset=ratio===null?'128':String(201.06*(1-ratio));
-  launcher.setAttribute('aria-label','Open mini apps. Generation in progress'+(ratio===null?'':', '+Math.round(ratio*100)+' percent'));
-  launcher.title='Generation in progress'+(ratio===null?'':' · '+Math.round(ratio*100)+'%');
+  launcher.setAttribute('aria-label','Open mini apps. Generation in progress'+(ratio===null?'':', '+Math.round(ratio*100)+' percent')+(queued?', '+queued+' waiting in queue':''));
+  launcher.title='Generation in progress'+(ratio===null?'':' · '+Math.round(ratio*100)+'%')+(queued?' · '+queued+' waiting':'');
 }
 function syncGenerationControls(){
   syncMiniAppGenerationStatus();
@@ -3900,6 +5003,25 @@ $('generation-close').addEventListener('click',closeGenerationModal);
 $('generation-running-cancel').addEventListener('click',cancelGeneration);
 $('generation-details-toggle').addEventListener('click',()=>{
   setGenerationDetailsExpanded(!$('generation-modal').classList.contains('show-details'));
+});
+$('generation-new-toggle').addEventListener('click',()=>{
+  const modal=$('generation-modal');
+  const beforeHeight=modal.open?modal.getBoundingClientRect().height:0;
+  const showForm=!modal.classList.contains('show-form');
+  modal.classList.toggle('show-form',showForm);
+  if(showForm)setGenerationDetailsExpanded(false);
+  syncGenerationNewToggle();
+  requestAnimationFrame(()=>{
+    if(!modal.open)return;
+    const afterHeight=modal.getBoundingClientRect().height;
+    if(Math.abs(afterHeight-beforeHeight)>2){
+      modal.animate(
+        [{height:beforeHeight+'px'},{height:afterHeight+'px'}],
+        {duration:240,easing:'cubic-bezier(.2,.8,.2,1)'}
+      );
+    }
+    if(showForm&&!isMobileViewport())$('prompt').focus({preventScroll:true});
+  });
 });
 $('state').addEventListener('click',()=>{
   openGenerationModal(true);
@@ -4039,7 +5161,7 @@ function restoreFormState(){
   let state;
   try{state=JSON.parse(localStorage.getItem(FORM_STATE_KEY)||'null');}catch{return;}
   if(!state||typeof state!=='object')return;
-  if(state.model&&models.some(model=>model.id===state.model&&model.available)){
+  if(state.model&&models.some(model=>model.id===state.model&&model.available&&model.visible!==false)){
     $('model').value=state.model;
     applyModel();
   }
@@ -4208,7 +5330,7 @@ function applyModel(){
   const tooManyImages=editFiles.length>imageLimit;
   $('warn').textContent=!m.available?(m.hint||'Unavailable')
     :tooManyImages?'This model accepts up to '+imageLimit+' reference images. Remove some before generating.':'';
-  $('go').disabled=!m.available||lastState==='running'||tooManyImages;
+  $('go').disabled=!m.available||tooManyImages;
   syncModelPickerSelection();
 }
 function modelImageLimit(model=models.find(x=>x.id===$('model').value)){
@@ -4316,11 +5438,12 @@ async function loadModels(){
     o.textContent=m.display_name||m.label;
     sel.appendChild(o);
   }
-  const first=models.find(m=>m.available); if(first) sel.value=first.id;
+  const first=models.find(m=>m.available&&m.visible!==false)||models.find(m=>m.visible!==false); if(first) sel.value=first.id;
   $('model-search').value='';
   renderModelPicker('');
   applyModel();
   restoreFormState();
+  ensureVisibleModelSelection();
   await restoreEditDraft();
   scheduleDurationEstimate();
 }
@@ -4380,18 +5503,28 @@ $('go').addEventListener('click',async()=>{
   }
   $('generation-modal').classList.remove('is-complete','show-details');
   $('generation-title').textContent='Generate image';
-  renderRunSnapshot(payload,selected,editFiles.slice());
-  savePrompt(payload.prompt);
   const res=await api('/api/generate',payload);
   if(res.error){$('warn').textContent=res.error;showErrorAlert(res.error,'Could not start generation');return;}
-  if(res.run_id){
+  savePrompt(payload.prompt);
+  if(res.run_id&&res.started){
     $('snapshot').dataset.runId=res.run_id;
     rememberSubmittedDraft(res.run_id);
+    renderRunSnapshot(payload,selected,editFiles.slice());
+    $('generation-modal').classList.remove('show-form');syncGenerationNewToggle();
+    latestJobStatus={...(latestJobStatus||{}),state:'running',progress:null};
+    syncGenerationControls();
+    setGenerationExpanded(true);
+    $('warn').textContent='';hideRunPreview();poll();
+  }else if(res.run_id){
+    $('model-picker-status').textContent='Added to generation queue at position '+res.position+'. It will run automatically.';
+    $('prompt').value='';$('neg').value='';$('seed').value='';$('extra').value='';
+    editFiles=[];renderEditFiles();
+    rememberSubmittedDraft(null);
+    saveFormState();void saveEditDraft();
+    scheduleDurationEstimate();
+    poll();
+    $('prompt').focus({preventScroll:true});
   }
-  latestJobStatus={...(latestJobStatus||{}),state:'running',progress:null};
-  syncGenerationControls();
-  setGenerationExpanded(true);
-  $('warn').textContent=''; hideRunPreview(); poll();
 });
 $('copy-log').addEventListener('click',async event=>{
   event.preventDefault();event.stopPropagation();
@@ -5184,6 +6317,7 @@ function requestScreenLock(){
     $('hf-token-status').textContent=$('hf-token').value?'Token saved in this browser.':'';
     activateConfigTab('appearance');
     openStudioModal($('config-modal'));
+    renderModelVisibilitySettings();
     loadStorage();
     loadNotificationSettings();
   });
@@ -5450,14 +6584,17 @@ function setUI(s){
   }else{
     hideRunPreview();
   }
+  renderQueue(s);
   syncGenerationControls();
-  if(running&&previousState!=='running'&&generationModal.open&&!isMobileViewport())
+  if(running&&previousState!=='running'&&generationModal.open&&!isMobileViewport()&&!generationModal.classList.contains('show-form'))
     setGenerationDetailsExpanded(true);
   const m=models.find(x=>x.id===$('model').value);
-  $('go').disabled=running||!(m&&m.available);
+  $('go').disabled=!(m&&m.available);
   $('reset-form').disabled=running;
   $('stop').disabled=!running;
   let label=s.state; if(running||s.elapsed) label+=' · '+duration(s.elapsed);
+  const queuedCount=(s.queue||[]).filter(item=>(item.state||'queued')==='queued').length;
+  if(queuedCount)label+=' · +'+queuedCount+' queued';
   $('state').textContent=label;
   $('state').className=running?'running':(s.state==='done'?'ok':(s.state==='error'?'err':''));
   $('state').setAttribute(
@@ -5493,14 +6630,18 @@ async function poll(){
   clearTimeout(timer);
   try{
     const s=await api('/api/status'); const prev=latestJobStatus?.state||lastState; setUI(s);
-    if(s.state==='error'&&prev==='running'){
+    if(s.last_result&&s.last_result.run_id&&s.last_result.run_id!==seenCompletedRunId){
+      seenCompletedRunId=s.last_result.run_id;
+      loadGallery();loadStorage();
+    }
+    if(s.state==='error'&&prev==='running'&&!((s.queue||[]).some(item=>(item.state||'queued')==='queued'))){
       const details=(s.log||'').trim().slice(-1600);
       showErrorAlert('Image generation failed (exit code '+s.returncode+').'+(details?'\n\nLast log output:\n'+details:''),'Generation failed');
     }
     if(s.state==='done'&&s.image&&prev==='running'){
       openGenerationModal(true);
     }
-    if(s.state==='running'){timer=setTimeout(poll,1000);}
+    if(s.state==='running'||(s.queue||[]).some(item=>(item.state||'queued')==='queued')){timer=setTimeout(poll,1000);}
     else if(prev==='running'||(s.state==='done'&&$('preview').style.display==='none')){
       loadGallery();loadStorage();
     }
@@ -5510,6 +6651,34 @@ async function poll(){
     $('state').className='err';
     timer=setTimeout(poll,3000);
   }
+}
+let remoteWatchTimer=null;
+async function watchRemoteGeneration(){
+  if(document.hidden)return;
+  try{
+    const s=await api('/api/status?summary=1');
+    if(!s||s.error||!s.state)return;
+    const remoteActive=s.state==='running'||(s.queue_count||0)>0;
+    const localStatus=latestJobStatus;
+    const localActive=!!localStatus&&(localStatus.state==='running'||(Array.isArray(localStatus.queue)&&localStatus.queue.some(item=>(item.state||'queued')==='queued')));
+    if(localActive)return;
+    const queueChanged=(s.queue_count||0)!==(localStatus?.queue_count||0);
+    const finishedChanged=s.last_result&&s.last_result.run_id&&s.last_result.run_id!==seenCompletedRunId;
+    if(remoteActive){
+      const modal=$('generation-modal');
+      if(modal.open&&!modal.classList.contains('show-details')&&!modal.classList.contains('is-complete')){
+        modal.classList.add('show-form');syncGenerationNewToggle();
+      }
+      poll();
+    }else if(queueChanged||finishedChanged){
+      poll();
+    }
+  }catch{}
+}
+function startRemoteGenerationWatcher(){
+  if(remoteWatchTimer)return;
+  remoteWatchTimer=setInterval(watchRemoteGeneration,5000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)watchRemoteGeneration();});
 }
 function revealRunPreview(){
   $('result-preview').hidden=false;
@@ -6268,7 +7437,7 @@ async function saveCurrentImageOrganization(updates){
 }
 function renderEditModelOptions(){
   const host=$('edit-model-list'),empty=$('edit-model-empty'),query=$('edit-model-search').value.trim().toLowerCase();
-  const candidates=models.filter(m=>m.image&&m.available);
+  const candidates=models.filter(m=>m.visible!==false&&m.image&&m.available);
   const matches=candidates.filter(m=>(m.label+' '+m.id+' '+(m.cmd||'')).toLowerCase().includes(query));
   const shown=matches.slice(0,30);
   host.replaceChildren();
@@ -6610,14 +7779,8 @@ function saveGalleryPrefs(){
   }));}catch{}
 }
 restoreGalleryPrefs();
-const galleryFiltersMedia=window.matchMedia('(max-width:700px)');
-let galleryFiltersManuallyToggled=false;
 const galleryFiltersDetails=$('gallery-filters');
-galleryFiltersDetails.open=!galleryFiltersMedia.matches;
-galleryFiltersDetails.querySelector('summary').addEventListener('click',()=>{galleryFiltersManuallyToggled=true;});
-galleryFiltersMedia.addEventListener('change',event=>{
-  if(!galleryFiltersManuallyToggled)galleryFiltersDetails.open=!event.matches;
-});
+galleryFiltersDetails.open=false;
 $('gallery-search').addEventListener('input',renderGalleryCards);
 ['gallery-model-filter','gallery-date-filter','gallery-collection-filter','gallery-tag-filter','gallery-sort','gallery-favorites-only','gallery-featured-only','gallery-group-variants']
   .forEach(id=>$(id).addEventListener('change',()=>{
@@ -6648,7 +7811,7 @@ $('gallery-delete-selected').addEventListener('click',async()=>{
   await loadGallery();
   if(result.skipped_favorites.length)$('gallery-summary').textContent+=' · '+result.skipped_favorites.length+' favorite(s) protected';
 });
-(async()=>{await loadModels();renderHistory();await refreshNsfwStatus();await loadGallery();await loadStorage();const s=await api('/api/status');setUI(s);if(s.state==='running')poll();})();
+(async()=>{await loadModels();renderHistory();await refreshNsfwStatus();await loadGallery();await loadStorage();const s=await api('/api/status');setUI(s);startRemoteGenerationWatcher();if(s.state==='running'||(s.queue||[]).some(item=>(item.state||'queued')==='queued'))poll();})();
 </script></body></html>
 """
 
@@ -6675,6 +7838,8 @@ def main():
         info = model_info(m)
         print("  [%s] %s%s" % ("ok" if info["available"] else "--", m["label"],
                                "" if info["available"] else "  <- " + str(info["hint"])))
+    if _start_next_job():
+        print("Resuming queued generation from the saved queue")
     threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
         httpd.serve_forever()

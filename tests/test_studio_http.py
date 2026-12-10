@@ -106,6 +106,141 @@ class StudioHttpTests(unittest.TestCase):
         )
         self.assertEqual(code, 400)
         self.assertIn("sender", json.loads(body)["error"])
+        code, _content_type, body = self.request(
+            "POST", "/api/settings/notifications",
+            {"telegram_enabled": True, "telegram_bot_token": "123456:ABCDEF",
+             "telegram_chat_id": "123456"},
+        )
+        self.assertEqual(code, 400)
+        self.assertIn("bot's own ID", json.loads(body)["error"])
+
+    def test_telegram_http_error_includes_telegram_description(self):
+        from io import BytesIO
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        body = json.dumps({
+            "ok": False, "error_code": 403,
+            "description": "Forbidden: the bot can't send messages to the bot",
+        }).encode()
+        error = HTTPError(
+            "https://api.telegram.org/bot123456:ABCDEF/sendMessage", 403,
+            "Forbidden", {}, BytesIO(body),
+        )
+        with patch.object(studio, "urlopen", side_effect=error):
+            ok, message = studio.send_telegram_notification(
+                {"telegram_bot_token": "123456:ABCDEF", "telegram_chat_id": "123456"},
+                "hello",
+            )
+        self.assertFalse(ok)
+        self.assertIn("403", message)
+        self.assertIn("can't send messages to the bot", message)
+
+    def test_telegram_photo_uploads_multipart_with_caption(self):
+        from unittest.mock import patch
+        image = Path(self.temp.name) / "result.png"
+        image.write_bytes(b"\x89PNG\r\n fake photo bytes")
+        captured = {}
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _size=-1):
+                return b'{"ok":true,"result":{}}'
+
+        def fake_urlopen(request, timeout=None):
+            captured["request"] = request
+            captured["timeout"] = timeout
+            return FakeResponse()
+
+        with patch.object(studio, "urlopen", side_effect=fake_urlopen):
+            ok, error = studio.send_telegram_photo(
+                {"telegram_bot_token": "123456:ABCDEF", "telegram_chat_id": "424242"},
+                "Generation completed\nModel: flux3", image,
+            )
+        self.assertEqual((ok, error), (True, ""))
+        request = captured["request"]
+        self.assertTrue(request.full_url.endswith("/sendPhoto"))
+        self.assertTrue(request.headers["Content-type"].startswith("multipart/form-data"))
+        body = request.data
+        self.assertIn(b'name="chat_id"', body)
+        self.assertIn(b"\r\n\r\n424242\r\n", body)
+        self.assertIn(b'name="caption"', body)
+        self.assertIn(b"Generation completed", body)
+        self.assertIn(b'filename="result.png"', body)
+        self.assertIn(b"fake photo bytes", body)
+
+    def test_generation_notification_sends_photo_only_when_done(self):
+        from unittest.mock import patch
+        self.store.save_notification_settings("local", {
+            "telegram_enabled": True, "telegram_bot_token": "123456:ABCDEF",
+            "telegram_chat_id": "424242", "email_enabled": False,
+        })
+        image = Path(self.temp.name) / "result.png"
+        image.write_bytes(b"\x89PNG\r\n fake photo bytes")
+        metadata = {
+            "model": "flux3", "w": 768, "h": 768,
+            "prompt": "A lighthouse (test) at dawn! 100% calm.",
+        }
+        with patch.object(studio, "send_telegram_photo", return_value=(True, "")) as photo, \
+                patch.object(studio, "send_telegram_notification", return_value=(True, "")) as text:
+            studio.send_generation_notification("local", "done", metadata, 12, str(image))
+            photo.assert_called_once()
+            self.assertEqual(photo.call_args[0][2], str(image))
+            self.assertIn("Generation completed", photo.call_args[0][1])
+            self.assertIn(">", photo.call_args[0][1])
+            self.assertIn(r"A lighthouse \(test\) at dawn\! 100% calm\.", photo.call_args[0][1])
+            text.assert_not_called()
+            photo.reset_mock()
+            studio.send_generation_notification("local", "error", metadata, 12, str(image))
+            photo.assert_not_called()
+            text.assert_called_once()
+            self.assertIn("Generation failed", text.call_args[0][1])
+            self.assertIn(">", text.call_args[0][1])
+            text.reset_mock()
+            photo.side_effect = [(False, "boom")]
+            studio.send_generation_notification("local", "done", metadata, 12, str(image))
+            photo.assert_called_once()
+            text.assert_called_once()
+
+    def test_model_visibility_endpoint_hides_and_restores_models(self):
+        def visible_by_id():
+            code, _content_type, body = self.request("GET", "/api/models")
+            self.assertEqual(code, 200)
+            return {model["id"]: model["visible"] for model in json.loads(body)}
+
+        self.assertTrue(all(visible_by_id().values()))
+        code, _content_type, body = self.request(
+            "POST", "/api/settings/models/visibility",
+            {"model_id": "qwen", "visible": False},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["hidden_model_ids"], ["qwen"])
+        self.assertFalse(visible_by_id()["qwen"])
+        code, _content_type, _body = self.request(
+            "POST", "/api/settings/models/visibility",
+            {"model_id": "unknown-model", "visible": False},
+        )
+        self.assertEqual(code, 400)
+        code, _content_type, _body = self.request(
+            "POST", "/api/settings/models/visibility",
+            {"model_id": "qwen", "visible": "yes"},
+        )
+        self.assertEqual(code, 400)
+        code, _content_type, body = self.request(
+            "POST", "/api/settings/models/visibility",
+            {"model_id": "qwen", "visible": True},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["hidden_model_ids"], [])
+        self.assertTrue(visible_by_id()["qwen"])
+        page = studio.PAGE
+        self.assertIn('id="model-visibility-list"', page)
+        self.assertIn("model-option-hide", page)
+        self.assertIn("function renderModelVisibilitySettings()", page)
 
     def test_existing_gallery_contract_and_uploaded_source_route(self):
         (self.outputs / "edited.png").write_bytes(b"generated bytes")
@@ -553,7 +688,7 @@ class StudioHttpTests(unittest.TestCase):
         self.assertNotIn("$('model-details-modal').showModal()", page)
         self.assertIn("#generation-modal:not(.is-generating):not(.is-complete):not(.has-run-details) #generation-result{display:none}", page)
         self.assertIn("justify-content:space-between;gap:12px;width:100%", page)
-        self.assertIn("if(latestJobStatus?.state==='running'&&!isMobileViewport())", page)
+        self.assertIn("if(latestJobStatus?.state==='running'&&!isMobileViewport()&&!modal.classList.contains('show-form'))", page)
         self.assertNotIn("useCount.toLocaleString()", page)
         self.assertIn("['Total uses (all users)'", page)
         self.assertIn("id=\"image-strength-wrap\" hidden", page)
@@ -575,7 +710,7 @@ class StudioHttpTests(unittest.TestCase):
         self.assertIn("position:fixed;inset:0;margin:0;width:100vw;height:100vh;height:100dvh", page)
         self.assertIn("#config-modal *,#config-modal *::before,#config-modal *::after{box-sizing:border-box;min-width:0}", page)
         self.assertIn("#storage-content{width:100%;max-width:100%;overflow-x:auto", page)
-        self.assertIn("grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch", page)
+        self.assertIn("grid-template-columns:repeat(3,minmax(0,1fr));align-items:stretch", page)
         self.assertIn('<span>Details</span>', page)
         self.assertIn('id="state" type="button"', page)
         self.assertIn("#generation-modal.is-generating.show-details #track,", page)
@@ -663,7 +798,7 @@ class StudioHttpTests(unittest.TestCase):
         self.assertEqual(entry["env"], {"MODEL": "klein", "OFFLOAD": "1"})
         page = studio.PAGE
         self.assertIn("model.id==='flux3'||model.id==='flux3-edit'?'klein'", page)
-        self.assertIn("const candidates=models.filter(m=>m.image&&m.available)", page)
+        self.assertIn("const candidates=models.filter(m=>m.visible!==false&&m.image&&m.available)", page)
 
     def test_running_generation_keeps_details_logs_copy_and_cancel_controls(self):
         page = studio.PAGE
@@ -685,6 +820,7 @@ class StudioHttpTests(unittest.TestCase):
         self.assertIn("#state.running{display:inline-flex", page)
         self.assertIn("$('state').className=running?'running'", page)
         self.assertIn("generation-modal.is-generating.show-details #generation-main{display:block", page)
+        self.assertIn("#generation-modal.is-generating{height:fit-content;min-height:0;max-height:90vh}", page)
         self.assertIn("$('generation-log-details').open=true", page)
         self.assertIn("$('snapshot-prompt').textContent='Prompt: '+(payload.prompt||'—')", page)
         self.assertIn("renderRunSnapshot(s.snapshot,snapshotModel,[])", page)
@@ -746,6 +882,395 @@ class StudioHttpTests(unittest.TestCase):
         finally:
             with studio.LOCK:
                 studio.JOB.update(previous)
+
+    def test_generation_queue_enqueue_reorder_and_cancel(self):
+        import time
+        from unittest.mock import patch
+        _code, _ct, body = self.request("GET", "/api/models")
+        available = next(
+            (model["id"] for model in json.loads(body) if model["available"]), None
+        )
+        if not available:
+            self.skipTest("no available model in this environment")
+        self.store.save_notification_settings("local", {
+            "telegram_enabled": True, "telegram_bot_token": "123456:ABCDEF",
+            "telegram_chat_id": "424242", "email_enabled": False,
+        })
+
+        def status_queue():
+            code, _ct, body = self.request("GET", "/api/status")
+            self.assertEqual(code, 200)
+            return json.loads(body)["queue"]
+
+        with patch.object(studio, "_start_next_job", return_value=False), \
+                patch.object(studio, "send_generation_notification") as notify:
+            code, _ct, body = self.request(
+                "POST", "/api/generate",
+                {"model": available, "prompt": "first queued prompt"},
+            )
+            self.assertEqual(code, 200)
+            first = json.loads(body)
+            self.assertFalse(first["started"])
+            self.assertEqual(first["position"], 1)
+            code, _ct, body = self.request(
+                "POST", "/api/generate",
+                {"model": available, "prompt": "second queued prompt"},
+            )
+            self.assertEqual(code, 200)
+            second = json.loads(body)
+            self.assertEqual(second["position"], 2)
+            queued = status_queue()
+            self.assertEqual(
+                [item["run_id"] for item in queued],
+                [first["run_id"], second["run_id"]],
+            )
+            self.assertEqual(queued[0]["snapshot"]["prompt"], "first queued prompt")
+
+            code, _ct, body = self.request(
+                "POST", "/api/queue/reorder",
+                {"run_ids": [second["run_id"], first["run_id"]]},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(
+                [item["run_id"] for item in status_queue()],
+                [second["run_id"], first["run_id"]],
+            )
+            code, _ct, _body = self.request(
+                "POST", "/api/queue/reorder", {"run_ids": [first["run_id"]]},
+            )
+            self.assertEqual(code, 400)
+
+            code, _ct, body = self.request(
+                "POST", "/api/queue/cancel", {"run_id": second["run_id"]},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body)["was"], "queued")
+            self.assertEqual(
+                [item["run_id"] for item in status_queue()], [first["run_id"]])
+            for _ in range(40):
+                if notify.call_count:
+                    break
+                time.sleep(0.05)
+            notify.assert_called_once()
+            self.assertEqual(notify.call_args[0][1], "cancelled")
+            code, _ct, _body = self.request(
+                "POST", "/api/queue/cancel",
+                {"run_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"},
+            )
+            self.assertEqual(code, 404)
+            code, _ct, _body = self.request(
+                "POST", "/api/queue/retry", {"run_id": second["run_id"]},
+            )
+            self.assertEqual(code, 404)
+            self.request(
+                "POST", "/api/queue/cancel", {"run_id": first["run_id"]})
+        self.assertEqual(status_queue(), [])
+        page = studio.PAGE
+        self.assertIn('id="generation-new-toggle"', page)
+        self.assertIn('id="generation-queue-list"', page)
+        self.assertIn("function renderQueue(s)", page)
+        self.assertIn("#generation-modal.is-generating.show-form", page)
+        self.assertIn("showForm?'Hide form':'New generation'", page)
+        self.assertIn('aria-pressed="false" aria-controls="generation-main"', page)
+        self.assertIn("#generation-modal.is-generating.show-form #generation-result{display:none!important}", page)
+        self.assertIn("container.classList.toggle('is-standalone'", page)
+        self.assertIn("#generation-queue.is-standalone{padding-top:12px}", page)
+
+    def test_api_spec_docs_and_job_lookup(self):
+        code, content_type, body = self.request("GET", "/api/openapi.json")
+        self.assertEqual(code, 200)
+        spec = json.loads(body)
+        self.assertEqual(spec["openapi"], "3.1.0")
+        self.assertIn("/api/generate", spec["paths"])
+        self.assertIn("/api/queue/retry", spec["paths"])
+        self.assertIn("/api/failed-generations", spec["paths"])
+        self.assertIn("/api/jobs/{run_id}", spec["paths"])
+        code, content_type, body = self.request("GET", "/api/docs")
+        self.assertEqual(code, 200)
+        self.assertIn("text/html", content_type)
+        self.assertIn("/api/openapi.json", body.decode())
+        self.assertIn('id="api-docs-link"', studio.PAGE)
+        code, _ct, body = self.request(
+            "GET", "/api/jobs/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        self.assertEqual(code, 404)
+        config = {
+            "model": "qwen", "backend": "local", "width": 768, "height": 768,
+            "steps": 20, "cfg": 4.0, "extra": "", "edit_mode": False,
+            "reference_count": 0, "reference_bytes": 0,
+        }
+        payload = {"snapshot": {"model": "qwen", "model_label": "Qwen",
+                                "prompt": "job lookup prompt", "w": 768, "h": 768},
+                   "meta": {"model": "qwen", "w": 768, "h": 768},
+                   "cmd": ["true"], "env": {}, "out_path": ""}
+        self.store.enqueue_generation_run(
+            config, "local", payload, "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        code, _ct, body = self.request(
+            "GET", "/api/jobs/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        self.assertEqual(code, 200)
+        job = json.loads(body)
+        self.assertEqual(job["state"], "queued")
+        self.assertEqual(job["snapshot"]["prompt"], "job lookup prompt")
+        code, _ct, _body = self.request("GET", "/api/jobs/not-a-uuid")
+        self.assertEqual(code, 400)
+
+    def test_status_summary_is_lightweight_and_counts_the_queue(self):
+        code, _ct, body = self.request("GET", "/api/status?summary=1")
+        self.assertEqual(code, 200)
+        summary = json.loads(body)
+        self.assertEqual(summary["state"], "idle")
+        self.assertEqual(summary["queue_count"], 0)
+        self.assertIn("last_result", summary)
+        self.assertIn("run_id", summary)
+        self.assertNotIn("log", summary)
+        self.assertNotIn("snapshot", summary)
+        self.assertNotIn("queue", summary)
+        config = {
+            "model": "qwen", "backend": "local", "width": 768, "height": 768,
+            "steps": 20, "cfg": 4.0, "extra": "", "edit_mode": False,
+            "reference_count": 0, "reference_bytes": 0,
+        }
+        self.store.enqueue_generation_run(
+            config, "local", {"snapshot": {"model": "qwen"}}, "summary-run-1")
+        code, _ct, body = self.request("GET", "/api/status?summary=1")
+        self.assertEqual(json.loads(body)["queue_count"], 1)
+        page = studio.PAGE
+        self.assertIn("watchRemoteGeneration", page)
+        self.assertIn("setInterval(watchRemoteGeneration,5000)", page)
+        self.assertIn("'/api/status?summary=1'", page)
+
+    def test_failed_generations_list_and_lite_retry(self):
+        import os
+        import sys
+        import time
+        from unittest.mock import patch
+        _code, _ct, body = self.request("GET", "/api/models")
+        self.assertTrue(any(model["available"] for model in json.loads(body)))
+        available = next(model["id"] for model in json.loads(body) if model["available"])
+        runner = self.outputs / "failing_runner.py"
+        runner.write_text("import sys\nsys.exit(3)\n")
+        reference = self.outputs / "studio-input-lite.png"
+        reference.write_bytes(b"reference bytes")
+        config = {
+            "model": available, "backend": "local", "width": 1024, "height": 768,
+            "steps": 20, "cfg": 4.0, "extra": "", "edit_mode": False,
+            "reference_count": 1, "reference_bytes": len(b"reference bytes"),
+        }
+        payload = {
+            "cmd": [sys.executable, str(runner)],
+            "env": dict(os.environ),
+            "out_path": str(self.outputs / "lite-fail.png"),
+            "meta": {
+                "model": available, "prompt": "lite retry prompt", "neg": "",
+                "w": 1024, "h": 768, "steps": 20, "seed": 9, "cfg": 4.0,
+                "extra": "", "_run_id": "lite-failed-run", "_user_id": "local",
+                "_input_paths": [str(reference)],
+            },
+            "snapshot": {"run_id": "lite-failed-run", "model": available,
+                         "model_label": "Fake", "prompt": "lite retry prompt",
+                         "w": 1024, "h": 768, "steps": 20, "seed": 9, "cfg": 4.0,
+                         "extra": "", "collection": "", "references": []},
+            "user_id": "local",
+        }
+        self.store.enqueue_generation_run(config, "local", payload, "lite-failed-run")
+        historical = self.store.start_generation_run(config)
+        self.store.finish_generation_run(historical, "failed", 12)
+        previous_job = dict(studio.JOB)
+        previous_last = dict(studio.LAST_RESULT)
+        try:
+            self.assertTrue(studio._start_next_job())
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                record = self.store.generation_run_record("lite-failed-run", "local")
+                if record and record["state"] == "failed":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(record["state"], "failed")
+            code, _ct, body = self.request("GET", "/api/failed-generations?limit=100")
+            self.assertEqual(code, 200)
+            failed = {item["run_id"]: item for item in json.loads(body)}
+            self.assertTrue(failed["lite-failed-run"]["has_payload"])
+            self.assertEqual(failed["lite-failed-run"]["snapshot"]["prompt"], "lite retry prompt")
+            self.assertFalse(failed[historical]["has_payload"])
+            code, _ct, _body = self.request(
+                "POST", "/api/queue/retry",
+                {"run_id": historical, "lite": True},
+            )
+            self.assertEqual(code, 404)
+            with patch.object(studio, "_start_next_job", return_value=False):
+                code, _ct, body = self.request(
+                    "POST", "/api/queue/retry",
+                    {"run_id": "lite-failed-run", "lite": True},
+                )
+            self.assertEqual(code, 200)
+            lite_body = json.loads(body)
+            self.assertTrue(lite_body["lite"])
+            self.assertEqual(lite_body["retried_from"], "lite-failed-run")
+            queued = self.store.queued_runs("local")
+            self.assertEqual(len(queued), 1)
+            lite_snapshot = queued[0]["payload"]["snapshot"]
+            self.assertEqual(lite_snapshot["w"], 512)
+            self.assertEqual(lite_snapshot["h"], 384)
+            self.assertEqual(lite_snapshot["prompt"], "lite retry prompt")
+        finally:
+            with studio.LOCK:
+                studio.JOB.update(previous_job)
+                studio.LAST_RESULT.update(previous_last)
+        page = studio.PAGE
+        self.assertIn('id="failed-generations-open"', page)
+        self.assertIn('id="failed-generations-modal"', page)
+        self.assertIn("function loadFailedGeneration(item)", page)
+        self.assertIn("id=\"lucide-gauge\"", page)
+
+    def test_queue_worker_advances_through_persisted_items(self):
+        import os
+        import sys
+        import time
+        runner = self.outputs / "fake_runner.py"
+        runner.write_text(
+            "import sys\n"
+            "open(sys.argv[1],'wb').write(bytes([137,80,78,71,13,10,26,10,"
+            "0,0,0,0,73,69,78,68,174,66,96,130]))\n"
+        )
+        config = {
+            "model": "qwen", "backend": "local", "width": 768, "height": 768,
+            "steps": 20, "cfg": 4.0, "extra": "", "edit_mode": False,
+            "reference_count": 0, "reference_bytes": 0,
+        }
+        outputs = []
+        for index in (1, 2):
+            out_path = self.outputs / ("queued-%d.png" % index)
+            outputs.append(out_path)
+            run_id = "queued-run-%d" % index
+            payload = {
+                "cmd": [sys.executable, str(runner), str(out_path)],
+                "env": dict(os.environ),
+                "out_path": str(out_path),
+                "meta": {
+                    "model": "qwen", "prompt": "queued %d" % index, "neg": "",
+                    "w": 768, "h": 768, "steps": 20, "seed": None, "cfg": 4.0,
+                    "extra": "", "_run_id": run_id, "_user_id": "local",
+                    "_input_paths": [],
+                },
+                "snapshot": {"run_id": run_id, "model": "qwen",
+                             "prompt": "queued %d" % index, "w": 768, "h": 768},
+                "user_id": "local",
+            }
+            self.store.enqueue_generation_run(config, "local", payload, run_id)
+        previous_job = dict(studio.JOB)
+        previous_last = dict(studio.LAST_RESULT)
+        try:
+            self.assertTrue(studio._start_next_job())
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                with studio.LOCK:
+                    state = studio.JOB["state"]
+                    last_run = studio.LAST_RESULT.get("run_id")
+                if state == "done" and last_run == "queued-run-2":
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("queue worker did not advance through both items")
+        finally:
+            with studio.LOCK:
+                studio.JOB.update(previous_job)
+                studio.LAST_RESULT.update(previous_last)
+        for out_path in outputs:
+            self.assertTrue(out_path.exists())
+        self.assertEqual(self.store.queued_runs("local"), [])
+        with self.store.connection() as conn:
+            statuses = [
+                row["status"] for row in conn.execute(
+                    "SELECT status FROM generation_runs ORDER BY started_at,id"
+                )
+            ]
+        self.assertEqual(statuses.count("succeeded"), 2)
+
+    def test_failed_generation_is_retained_for_retry_and_dismiss(self):
+        import os
+        import sys
+        import time
+        runner = self.outputs / "failing_runner.py"
+        runner.write_text("import sys\nsys.exit(3)\n")
+        reference = self.outputs / "studio-input-keep.png"
+        reference.write_bytes(b"reference bytes")
+        config = {
+            "model": "qwen", "backend": "local", "width": 768, "height": 768,
+            "steps": 20, "cfg": 4.0, "extra": "", "edit_mode": False,
+            "reference_count": 1, "reference_bytes": len(b"reference bytes"),
+        }
+        payload = {
+            "cmd": [sys.executable, str(runner)],
+            "env": dict(os.environ),
+            "out_path": str(self.outputs / "will-fail.png"),
+            "meta": {
+                "model": "qwen", "prompt": "will fail", "neg": "",
+                "w": 768, "h": 768, "steps": 20, "seed": None, "cfg": 4.0,
+                "extra": "", "_run_id": "failed-run-1", "_user_id": "local",
+                "_input_paths": [str(reference)],
+            },
+            "snapshot": {"run_id": "failed-run-1", "model": "qwen",
+                         "prompt": "will fail", "w": 768, "h": 768},
+            "user_id": "local",
+        }
+        self.store.enqueue_generation_run(config, "local", payload, "failed-run-1")
+        previous_job = dict(studio.JOB)
+        previous_last = dict(studio.LAST_RESULT)
+        try:
+            def wait_for_failed(ended_after=0):
+                deadline = time.time() + 10
+                while time.time() < deadline:
+                    record = self.store.generation_run_record("failed-run-1", "local")
+                    with self.store.connection() as conn:
+                        row = conn.execute(
+                            "SELECT ended_at FROM generation_runs WHERE id='failed-run-1'"
+                        ).fetchone()
+                    if record and record["state"] == "failed" and row["ended_at"] > ended_after:
+                        return row["ended_at"]
+                    time.sleep(0.05)
+                self.fail("failed generation was not retained after running")
+            self.assertTrue(studio._start_next_job())
+            first_ended = wait_for_failed()
+            self.assertTrue(reference.exists())
+            items = self.store.queue_items("local")
+            self.assertEqual(
+                [(item["run_id"], item["state"]) for item in items],
+                [("failed-run-1", "failed")],
+            )
+            self.assertEqual(
+                items[0]["payload"]["snapshot"]["prompt"], "will fail")
+            code, body = studio.retry_queue_item("failed-run-1", "local")
+            self.assertEqual(code, 200)
+            wait_for_failed(first_ended)
+            self.assertTrue(reference.exists())
+            code, body = studio.dismiss_queue_item("failed-run-1", "local")
+            self.assertEqual(code, 200)
+        finally:
+            with studio.LOCK:
+                studio.JOB.update(previous_job)
+                studio.LAST_RESULT.update(previous_last)
+        self.assertFalse(reference.exists())
+        self.assertEqual(self.store.queue_items("local"), [])
+        self.assertIsNone(self.store.generation_run_record("failed-run-1", "local"))
+
+    def test_status_progress_handles_percent_only_lines(self):
+        with studio.LOCK:
+            previous = (studio.JOB["state"], list(studio.JOB["lines"]), studio.JOB["cur"])
+            studio.JOB.update(
+                state="running",
+                lines=["  45%|\u2588\u2588\u2588\u2588| 1.2MB/s"],
+                cur="",
+            )
+        try:
+            payload = studio.status_payload()
+            self.assertEqual(
+                payload["progress"],
+                {"label": "Downloading", "cur": 45, "total": 100, "eta": None},
+            )
+            summary = studio.status_payload(summary=True)
+            self.assertEqual(summary["progress"]["total"], 100)
+        finally:
+            with studio.LOCK:
+                studio.JOB.update(state=previous[0], lines=previous[1], cur=previous[2])
 
     def test_running_generation_can_be_cancelled_before_process_handle_is_ready(self):
         with studio.LOCK:
