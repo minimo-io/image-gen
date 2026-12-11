@@ -1125,13 +1125,15 @@ class StudioStore:
                     )
             conn.commit()
 
-    def source_asset(self, asset_id: str) -> tuple[Path, str, str] | None:
+    def source_asset(
+        self, asset_id: str, user_id: str = LOCAL_USER_ID
+    ) -> tuple[Path, str, str] | None:
         with self.connection() as conn:
             row = conn.execute(
                 """SELECT a.relative_path,a.mime_type,a.original_name
                    FROM source_assets a WHERE a.id=? AND a.user_id=?
                      AND a.deleted_at IS NULL""",
-                (asset_id, LOCAL_USER_ID),
+                (asset_id, user_id),
             ).fetchone()
             if row is None:
                 return None

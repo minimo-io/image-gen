@@ -1,11 +1,14 @@
 import http.client
 import base64
 import json
+import sys
 import tempfile
 import threading
+import types
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 import studio
 from studio_db import StudioStore
@@ -27,6 +30,9 @@ class StudioHttpTests(unittest.TestCase):
         self.assertNotIn('id="lb-favorite-count"', studio.PAGE)
         self.assertNotIn("favorite?'Remove from favorites':'Add to favorites')+'</span>'", studio.PAGE)
         self.assertIn('id="lb-actions-modal"', studio.PAGE)
+        self.assertIn('class="lb-actions-trigger" type="button"', studio.PAGE)
+        self.assertIn(">⋮</button>", studio.PAGE)
+        self.assertIn(".lb-actions-trigger{display:grid;place-items:center;width:44px;height:44px", studio.PAGE)
         self.assertIn("openStudioModal($('lb-actions-modal'))", studio.PAGE)
         self.assertIn("if(event.target===$('lb-actions-modal'))closeStudioModal($('lb-actions-modal'))", studio.PAGE)
         self.assertIn("@media(max-width:700px)", studio.PAGE)
@@ -78,15 +84,201 @@ class StudioHttpTests(unittest.TestCase):
         self.temp.cleanup()
 
     def request(self, method, path, payload=None):
+        code, content_type, data, _headers = self.request_full(method, path, payload)
+        return code, content_type, data
+
+    def request_full(self, method, path, payload=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         body = json.dumps(payload).encode() if payload is not None else None
         headers = {"Content-Type": "application/json"} if body is not None else {}
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         data = response.read()
-        result = response.status, response.getheader("Content-Type"), data
+        result = (
+            response.status,
+            response.getheader("Content-Type"),
+            data,
+            {key.lower(): value for key, value in response.getheaders()},
+        )
         connection.close()
         return result
+
+    @staticmethod
+    def fake_png2webp_module():
+        module = types.ModuleType("png2webp")
+
+        class FakeConversionError(ValueError):
+            pass
+
+        def convert_bytes(source, *, quality, mode, force, max_pixels):
+            if source == b"bad image":
+                raise FakeConversionError("Could not decode image")
+            output = b"RIFF-test-WEBP"
+            return types.SimpleNamespace(
+                width=2,
+                height=2,
+                source_size=len(source),
+                output_size=len(output),
+                mode="lossless" if mode == "auto" else mode,
+                data=output,
+                converted=True,
+                reason=None,
+                savings_bytes=len(source) - len(output),
+                savings_percent=(1 - len(output) / len(source)) * 100,
+            )
+
+        module.ConversionError = FakeConversionError
+        module.convert_bytes = convert_bytes
+        return module
+
+    def test_webp_status_explains_core_setup(self):
+        code, _content_type, body = self.request("GET", "/api/tools/webp/status")
+        self.assertEqual(code, 200)
+        result = json.loads(body)
+        self.assertIn("available", result)
+        if not result["available"]:
+            self.assertIn("requirements.txt", result["install_command"])
+            convert_code, _convert_type, convert_body = self.request(
+                "POST", "/api/tools/webp/convert", {"files": []}
+            )
+            self.assertEqual(convert_code, 503)
+            self.assertIn("requirements.txt", json.loads(convert_body)["install_command"])
+
+    def test_webp_real_library_conversion_when_core_dependency_is_installed(self):
+        if not studio.webp_converter_status()["available"]:
+            self.skipTest("Studio WebP dependencies are not installed in this Python environment")
+        from io import BytesIO
+        from PIL import Image
+
+        source_image = Image.new("RGBA", (8, 8), (30, 90, 150, 160))
+        source_buffer = BytesIO()
+        source_image.save(source_buffer, format="PNG")
+        payload = {
+            "files": [{
+                "name": "real.png",
+                "data": "data:image/png;base64," + base64.b64encode(source_buffer.getvalue()).decode(),
+            }],
+            "mode": "lossless",
+            "force": True,
+        }
+        code, content_type, body = self.request(
+            "POST", "/api/tools/webp/convert", payload
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(content_type, "image/webp")
+        with Image.open(BytesIO(body)) as converted:
+            self.assertEqual(converted.getpixel((0, 0)), (30, 90, 150, 160))
+        self.assertEqual(list(self.outputs.glob("*.webp")), [])
+
+    def test_webp_single_conversion_returns_webp_and_does_not_save_to_outputs(self):
+        source = b"an image payload larger than the fake WebP"
+        payload = {
+            "files": [{
+                "name": "upload.png",
+                "data": "data:image/png;base64," + base64.b64encode(source).decode(),
+            }],
+            "quality": 85,
+            "mode": "auto",
+        }
+        fake_module = self.fake_png2webp_module()
+        with patch.object(studio, "webp_converter_status", return_value={"available": True}), \
+                patch.dict(sys.modules, {"png2webp": fake_module}):
+            code, content_type, body, headers = self.request_full(
+                "POST", "/api/tools/webp/convert", payload
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(content_type, "image/webp")
+        self.assertEqual(body, b"RIFF-test-WEBP")
+        self.assertEqual(headers["cache-control"], "private, no-store")
+        report = json.loads(base64.b64decode(headers["x-studio-webp-report"]))
+        self.assertEqual(report["converted_count"], 1)
+        self.assertEqual(report["results"][0]["output_name"], "upload.webp")
+        self.assertEqual(list(self.outputs.glob("*.webp")), [])
+
+    def test_webp_batch_returns_zip_with_report_and_unique_names(self):
+        payload = {
+            "files": [
+                {"name": "same.png", "data": "data:image/png;base64," + base64.b64encode(b"first image payload").decode()},
+                {"name": "same.jpg", "data": "data:image/jpeg;base64," + base64.b64encode(b"second image payload").decode()},
+            ],
+            "mode": "lossless",
+        }
+        fake_module = self.fake_png2webp_module()
+        with patch.object(studio, "webp_converter_status", return_value={"available": True}), \
+                patch.dict(sys.modules, {"png2webp": fake_module}):
+            code, content_type, body, _headers = self.request_full(
+                "POST", "/api/tools/webp/convert", payload
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(content_type, "application/zip")
+        import io
+        import zipfile
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            self.assertEqual(set(archive.namelist()), {
+                "same.webp", "same-2.webp", "conversion-report.json",
+            })
+            report = json.loads(archive.read("conversion-report.json"))
+        self.assertEqual(report["converted_count"], 2)
+
+    def test_webp_rejects_locked_gallery_images_and_path_traversal(self):
+        image = self.outputs / "private.png"
+        image.write_bytes(b"private image bytes")
+        self.store.reconcile_files()
+        code, _body = studio.update_gallery_metadata({"name": image.name, "nsfw": True})
+        self.assertEqual(code, 200)
+        fake_module = self.fake_png2webp_module()
+        with patch.object(studio, "webp_converter_status", return_value={"available": True}), \
+                patch.dict(sys.modules, {"png2webp": fake_module}):
+            locked_code, _ctype, locked_body = self.request(
+                "POST", "/api/tools/webp/convert", {"gallery_names": [image.name]}
+            )
+            path_code, _ctype, path_body = self.request(
+                "POST", "/api/tools/webp/convert", {"gallery_names": ["../private.png"]}
+            )
+        self.assertEqual(locked_code, 403)
+        self.assertIn("Unlock NSFW", json.loads(locked_body)["error"])
+        self.assertEqual(path_code, 400)
+        self.assertIn("plain filenames", json.loads(path_body)["error"])
+
+    def test_webp_converts_saved_asset_without_persisting_output(self):
+        source = b"\x89PNG\r\n\x1a\nasset image payload"
+        asset = self.store.create_source_asset("saved-reference.png", "image/png", source)
+        fake_module = self.fake_png2webp_module()
+        with patch.object(studio, "webp_converter_status", return_value={"available": True}), \
+                patch.dict(sys.modules, {"png2webp": fake_module}):
+            code, content_type, body, headers = self.request_full(
+                "POST", "/api/tools/webp/convert", {"asset_ids": [asset["id"]]}
+            )
+            missing_code, _missing_type, missing_body = self.request(
+                "POST", "/api/tools/webp/convert", {"asset_ids": ["a" * 32]}
+            )
+            invalid_code, _invalid_type, invalid_body = self.request(
+                "POST", "/api/tools/webp/convert", {"asset_ids": ["../asset.png"]}
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(content_type, "image/webp")
+        self.assertEqual(body, b"RIFF-test-WEBP")
+        report = json.loads(base64.b64decode(headers["x-studio-webp-report"]))
+        self.assertEqual(report["results"][0]["source_name"], "saved-reference.png")
+        self.assertEqual(missing_code, 404)
+        self.assertIn("Asset not found", json.loads(missing_body)["error"])
+        self.assertEqual(invalid_code, 400)
+        self.assertIn("Asset identifiers", json.loads(invalid_body)["error"])
+        self.assertEqual(list(self.outputs.glob("*.webp")), [])
+
+    def test_webp_openapi_documents_optional_converter(self):
+        code, _content_type, body = self.request("GET", "/api/openapi.json")
+        self.assertEqual(code, 200)
+        spec = json.loads(body)
+        self.assertIn("/api/tools/webp/status", spec["paths"])
+        convert = spec["paths"]["/api/tools/webp/convert"]["post"]
+        self.assertEqual(
+            convert["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/WebpConvertRequest",
+        )
+        schema = spec["components"]["schemas"]["WebpConvertRequest"]
+        self.assertIn("asset_ids", schema["properties"])
+        self.assertIn("Asset id", schema["description"])
 
     def test_notification_settings_never_return_credentials_and_validate_enabled_channels(self):
         code, _content_type, body = self.request(
@@ -631,13 +823,13 @@ class StudioHttpTests(unittest.TestCase):
             "image-plus", "folder-open", "sparkles", "lock-keyhole", "trash", "eye", "x",
             "circle-help", "settings", "keyboard", "plus", "download", "maximize",
             "minimize", "chevron-left", "chevron-right", "chevron-down", "star",
-            "layout-grid", "check", "pencil",
+            "layout-grid", "images", "check", "pencil",
         ):
             self.assertIn('id="lucide-' + icon + '"', page)
         self.assertIn('id="lucide-settings" viewBox="0 0 24 24"><path d="M9.671 4.136', page)
         self.assertIn('<circle cx="12" cy="12" r="3"/></symbol>', page)
-        self.assertIn('className=\'asset-preview\'', page)
-        self.assertIn('className=\'asset-delete delete-overlay\'', page)
+        self.assertIn("className='media-preview'", page)
+        self.assertIn("className='media-delete delete-overlay'", page)
         self.assertIn('id="generation-running-track"', page)
         self.assertIn('class="launch-progress-ring"', page)
         self.assertIn("stroke:color-mix(in srgb,var(--text) 72%,transparent);stroke-width:3.5", page)
@@ -703,6 +895,38 @@ class StudioHttpTests(unittest.TestCase):
         self.assertIn("m.image_mode==='init'?'Starting image (img2img)'", page)
         self.assertIn("cmd += [\"--image\", input_paths[0]]", Path(studio.__file__).read_text())
         self.assertIn('id="mini-apps-close" class="modal-close-icon"', page)
+        self.assertIn('id="mini-app-webp"', page)
+        self.assertIn('id="webp-converter-modal"', page)
+        self.assertIn("function openMediaLibrary(", page)
+        self.assertIn("function mediaLibraryItems()", page)
+        self.assertIn('data-media-filter="asset"', page)
+        self.assertIn('data-media-filter="gallery"', page)
+        self.assertIn("openMediaLibrary('webp')", page)
+        self.assertNotIn('id="gallery-image-modal"', page)
+        self.assertNotIn('id="webp-gallery-picker"', page)
+        self.assertIn('id="lb-webp"', page)
+        self.assertIn("selection:['gallery:'+item.name]", page)
+        self.assertIn("asset_ids:assetIds,gallery_names:galleryNames", page)
+        self.assertIn('id="webp-converter-footer"', page)
+        self.assertIn('id="assets-modal-footer"', page)
+        self.assertIn("$('assets-title').textContent=purpose==='webp'?'Select images to convert':'Media library'", page)
+        self.assertIn("'Close image selection':'Close media library'", page)
+        self.assertIn("'Choose supported PNG/JPEG images from Assets, generated images, or this device to convert to WebP.'", page)
+        self.assertIn('id="assets-grid-scroll"', page)
+        self.assertIn("#assets-modal{display:flex;flex-direction:column", page)
+        self.assertIn("#assets-grid-scroll{flex:1;min-height:0;overflow:auto", page)
+        self.assertIn("#assets-modal-footer{flex:none;", page)
+        self.assertGreater(page.index('id="webp-download"'), page.index('id="webp-converter-footer"'))
+        self.assertGreater(page.index('id="assets-add-selected"'), page.index('id="assets-modal-footer"'))
+        self.assertIn('id="webp-progress" class="webp-progress" role="progressbar"', page)
+        self.assertIn("#webp-converter-modal{display:flex;flex-direction:column", page)
+        self.assertIn("#webp-converter-modal .webp-back{display:block;align-self:flex-start;width:max-content", page)
+        self.assertIn("async function webpResponseBlob(response,requestId,sessionId)", page)
+        self.assertIn("function invalidateWebpSession()", page)
+        self.assertIn("removeAttribute('download')", page)
+        self.assertIn("singleWebp&&(successful.length!==1||report.results?.length!==1)", page)
+        self.assertIn("Generated image", page)
+        self.assertIn("Originals are unchanged", page)
         self.assertIn('id="lb-copy-prompt"', page)
         self.assertIn('id="lb-copy-prompt" type="button" aria-live="polite"', page)
         self.assertIn("$('lb-copy-prompt').addEventListener('click',async()=>", page)
@@ -727,7 +951,7 @@ class StudioHttpTests(unittest.TestCase):
         self.assertIn("function syncAssetsRoute()", page)
         self.assertIn("$('assets-modal').addEventListener('close'", page)
         self.assertIn("image.dataset.fallbackTried!=='true'", page)
-        self.assertIn("image.src=asset.url", page)
+        self.assertIn("image.dataset.originalUrl='/source-assets/'+encodeURIComponent(reference.id)", page)
         self.assertIn("dialog:not(#generation-modal):not(#source-preview-modal) .modal-close-icon{position:absolute;top:12px;right:12px", page)
         self.assertIn(':root[data-keyboard-nav="true"] button:focus', page)
         self.assertIn("event.key==='Tab'", page)
@@ -744,7 +968,7 @@ class StudioHttpTests(unittest.TestCase):
         self.assertIn("function syncCfgControls(source)", page)
         self.assertIn("Lower CFG gives the model more freedom", page)
         self.assertIn("'Replace reference image'", page)
-        self.assertIn("'Add selected Assets ('+assetPickerSelection.size+')'", page)
+        self.assertIn("'Add selected as references ('+selected+')'", page)
         self.assertIn("const saveOnlyToLibrary=$('assets-modal').open", page)
         self.assertIn("if(saveOnlyToLibrary){", page)
         self.assertIn("saved to your library.", page)
@@ -752,13 +976,13 @@ class StudioHttpTests(unittest.TestCase):
         self.assertIn('id="nsfw-reveal-error"', page)
         for close_id in (
             "info-close", "stats-close", "config-close", "prompt-vault-close",
-            "mini-apps-close", "compare-close", "assets-close", "source-preview-close",
+            "mini-apps-close", "webp-converter-close", "compare-close", "assets-close", "source-preview-close",
             "shortcuts-close",
         ):
             self.assertIn('id="' + close_id + '" class="modal-close-icon"', page)
         for close_label in (
             "Close error message", "Close model selection",
-            "Close image source options", "Close gallery picker", "Close NSFW unlock",
+            "Close image source options", "Close NSFW unlock",
         ):
             self.assertIn('aria-label="' + close_label + '"', page)
 
@@ -839,7 +1063,7 @@ class StudioHttpTests(unittest.TestCase):
     def test_assets_cannot_be_attached_while_generation_is_running(self):
         page = studio.PAGE
         self.assertIn('id="assets-generation-notice"', page)
-        self.assertIn("button.disabled=lastState==='running'||assetGenerationStatusUnavailable", page)
+        self.assertIn("button.disabled=button.dataset.selectable!=='true'||(!isWebp&&running)", page)
         self.assertIn("if(await refreshAssetGenerationState()==='running')", page)
         self.assertIn("not added as generation references because a generation is running", page)
 

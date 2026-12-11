@@ -5,6 +5,7 @@ An open-source AI image-generation studio designed to run on your own machine an
 ## Run
 
 ```sh
+python3 -m pip install -r requirements.txt
 python3 studio.py
 ```
 
@@ -16,11 +17,91 @@ Set `HOST=127.0.0.1` to restrict access to the host, or set `PORT` to use a diff
 HOST=127.0.0.1 PORT=7861 python3 studio.py
 ```
 
+## Self-host from GitHub
+
+The studio runs on the computer where you start it. Its web page is served by
+that computer, and generated images, the gallery database, and model files stay
+in that checkout unless you configure another storage location. No account or
+cloud service is required. Model runners and model weights are separate local
+setup steps; a fresh clone can open the studio UI before models are installed,
+but models whose runner is missing will be unavailable. Some runners download
+missing weights when first used; others need manual setup—follow the
+instructions for the specific runner and model you want.
+
+```sh
+git clone https://github.com/minimo-io/image-gen.git
+cd image-gen
+python3 --version
+python3 -m pip install -r requirements.txt
+HOST=127.0.0.1 python3 studio.py
+```
+
+Open `http://127.0.0.1:7860` on the same computer. Python 3.10 or newer is
+recommended. The base requirements install Pillow, used by Studio's built-in
+WebP converter. The converter itself is included with the Studio. Each
+image-generation runner has its own separate setup requirements and model
+weights.
+
+**Network access matters:** the default `HOST=0.0.0.0` listens on every network
+interface. The studio API currently has no login, so anyone who can reach it
+can use its controls and access its local studio data. Keep it on loopback for
+one-computer use (`HOST=127.0.0.1`). For another device, use a trusted private
+network such as your Tailnet, restrict access with your firewall, and do not
+forward the port or expose it directly to the public internet. The built-in
+server uses HTTP; use a trusted network/VPN or a reverse proxy configured for
+both TLS and authentication on networks you do not control. Clients
+that connect to one studio share that studio's gallery, queue, Assets, and
+settings.
+
+Generated images and temporary edit files live under `outputs/`; the SQLite
+database is under `data/`; model files and caches live under `models/`. These
+runtime directories are Git-ignored. Back them up separately if you want to
+preserve your work.
+
 Choose **System**, **Light**, or **Dark** in Configuration → Appearance. The choice is saved in each browser; System follows that device's operating-system appearance.
 
 ## Prompt vault
 
-Use the fixed mini-apps button in the bottom-right corner to open Generate image, Assets, Prompt ideas, or Lock screen. Prompt ideas and Assets are saved in SQLite on the studio host, so browsers connected to this same studio—including desktop and Tailnet clients—share them. The browser-local recent-prompt history remains separate.
+Use the fixed Mini apps button in the bottom-right corner to open Generate
+image, Assets, Convert to WebP, Prompt ideas, or Lock screen. Prompt ideas and
+Assets are saved in SQLite on the studio host, so browsers connected to this
+same studio—including desktop and Tailnet clients—share them. The browser-local
+recent-prompt history remains separate.
+
+### WebP conversion
+
+WebP conversion is included in the Studio's standard dependencies. The **Convert
+to WebP** Mini app converts PNG/JPEG uploads, saved Assets, or
+generated images selected from the gallery. Unsupported formats are visible in
+the pickers but disabled. It tries lossless and lossy encodings in automatic
+mode and keeps the smaller result. It skips a conversion when WebP would be
+larger unless you choose **Keep WebP even if larger**. Originals are never
+modified. One result downloads as a `.webp`; a batch downloads as a `.zip` with
+a conversion report.
+
+The standard Studio setup installs its converter and Pillow into the **same
+Python environment** that runs `studio.py`:
+
+```sh
+python3 -m pip install -r requirements.txt
+```
+
+This installs Pillow, which supplies the WebP encoder; the shared conversion
+library is included in the Studio source. Installation needs internet access to
+download Pillow, but not Git. Conversion itself runs locally on the studio
+computer and does not send images to an external conversion service. When you select a file from
+another device, its bytes are sent over your connection to the studio computer.
+Uploads are held in memory for the request, and converted files are returned as
+downloads—they are not written to `outputs/`, added to the gallery, or retained
+by the studio.
+Selected NSFW gallery images still require that browser session to be unlocked.
+
+If the required package is missing or Pillow has no WebP support, install the
+standard requirements above. The web converter accepts up to 20 images and
+20 MB of combined source files per
+request, with a 40-megapixel limit per image, an 80-megapixel batch limit, and
+a 64 MB download limit. The standalone `png2webp -dir ...` command is available
+from the separate [png2webp project](https://github.com/borumbombum/png2webp).
 
 ## Model runners
 

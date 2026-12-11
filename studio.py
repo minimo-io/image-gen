@@ -2,7 +2,7 @@
 """
 studio.py: a tiny local web UI for your image-generation scripts.
 
-- Python standard library only (no pip installs, no extra disk use).
+- Python standard library plus Pillow for built-in WebP conversion.
 - Wraps: local-img.sh (Klein, Qwen Turbo), the Qwen base script, and mflux-generate-flux2.
 - One job at a time (16 GB machine). Live log + progress bar, cancel button, gallery.
 
@@ -16,6 +16,7 @@ import codecs
 import hashlib
 import hmac
 import ipaddress
+import io
 import json
 import math
 import mimetypes
@@ -36,6 +37,7 @@ import tempfile
 import time
 import uuid
 import webbrowser
+import zipfile
 from email.message import EmailMessage
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,6 +48,7 @@ from urllib.request import Request, urlopen
 from studio_db import LOCAL_USER_ID, StudioStore
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "vendor"))
 OUT_DIR = HERE / "outputs"
 PROMPT_VAULT_PATH = HERE / "prompt-vault.json"
 DATA_DIR = Path(os.environ.get("STUDIO_DATA_DIR", HERE / "data")).expanduser()
@@ -63,6 +66,12 @@ HF_HOME = MODELS_ROOT / "hf"
 HF_HUB_CACHE = HF_HOME / "hub"
 PORT = int(os.environ.get("PORT", "7860"))
 HOST = os.environ.get("HOST", "0.0.0.0")
+WEBP_MAX_BODY_BYTES = 29 * 1024 * 1024
+WEBP_MAX_INPUT_BYTES = 20 * 1024 * 1024
+WEBP_MAX_INPUTS = 20
+WEBP_MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+WEBP_MAX_PIXELS = 40_000_000
+WEBP_MAX_TOTAL_PIXELS = 80_000_000
 MFLUX_ARGS = os.environ.get(
     "MFLUX_ARGS",
     "--model ar9av/FLUX.2-klein-4B-mflux-4bit --base-model flux2-klein-4b",
@@ -1756,6 +1765,244 @@ def delete_source_asset(data):
         return 500, {"error": "Could not delete Asset: %s" % exc}
 
 
+def webp_converter_status():
+    install_command = "python3 -m pip install -r requirements.txt"
+    try:
+        from PIL import features
+        from png2webp import convert_bytes  # noqa: F401
+        if not features.check("webp"):
+            return {
+                "available": False,
+                "reason": "The installed Pillow build does not include WebP support.",
+                "install_command": install_command,
+            }
+    except ImportError:
+        return {
+            "available": False,
+            "reason": "Studio's required WebP dependencies are not installed.",
+            "install_command": install_command,
+        }
+    return {"available": True}
+
+
+def _webp_output_name(source_name, used_names):
+    stem = Path(source_name).stem
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip(".-_")[:100] or "image"
+    candidate = stem + ".webp"
+    suffix = 2
+    while candidate.lower() in used_names:
+        candidate = "%s-%d.webp" % (stem, suffix)
+        suffix += 1
+    used_names.add(candidate.lower())
+    return candidate
+
+
+def convert_webp_request(data, user_id, nsfw_unlocked=False):
+    """Convert browser uploads, saved Assets, and gallery images in memory."""
+    status = webp_converter_status()
+    if not status["available"]:
+        return 503, {
+            "error": status["reason"],
+            "install_command": status["install_command"],
+        }
+
+    files = data.get("files", [])
+    gallery_names = data.get("gallery_names", [])
+    asset_ids = data.get("asset_ids", [])
+    if (not isinstance(files, list) or not isinstance(gallery_names, list)
+            or not isinstance(asset_ids, list)):
+        return 400, {"error": "files, gallery_names, and asset_ids must be arrays"}
+    if len(files) + len(gallery_names) + len(asset_ids) > WEBP_MAX_INPUTS:
+        return 413, {"error": "Choose no more than %d images" % WEBP_MAX_INPUTS}
+    if not files and not gallery_names and not asset_ids:
+        return 400, {"error": "Choose at least one image"}
+
+    quality = data.get("quality", 90)
+    if isinstance(quality, bool) or not isinstance(quality, int) or not 0 <= quality <= 100:
+        return 400, {"error": "quality must be a whole number from 0 to 100"}
+    mode = data.get("mode", "auto")
+    if mode not in ("auto", "lossless", "lossy"):
+        return 400, {"error": "mode must be auto, lossless, or lossy"}
+    force = data.get("force", False)
+    if not isinstance(force, bool):
+        return 400, {"error": "force must be true or false"}
+
+    sources = []
+    total_input_bytes = 0
+    for item in files:
+        if not isinstance(item, dict):
+            return 400, {"error": "Each uploaded image must include a name and data URL"}
+        name, encoded = item.get("name"), item.get("data")
+        if (not isinstance(name, str) or not name or len(name) > 240
+                or Path(name).name != name
+                or Path(name).suffix.lower() not in (".png", ".jpg", ".jpeg")):
+            return 400, {"error": "Uploaded image names must be PNG or JPEG filenames"}
+        match = re.fullmatch(
+            r"data:image/(png|jpeg);base64,([A-Za-z0-9+/=]+)",
+            encoded if isinstance(encoded, str) else "",
+        )
+        if not match:
+            return 400, {"error": "Choose PNG or JPEG images"}
+        expected_mime = "png" if Path(name).suffix.lower() == ".png" else "jpeg"
+        if match.group(1) != expected_mime:
+            return 400, {"error": "Image filename and image data type do not match"}
+        try:
+            image_bytes = base64.b64decode(match.group(2), validate=True)
+        except (ValueError, base64.binascii.Error):
+            return 400, {"error": "An uploaded image has invalid base64 data"}
+        if not image_bytes:
+            return 400, {"error": "An uploaded image is empty"}
+        total_input_bytes += len(image_bytes)
+        if total_input_bytes > WEBP_MAX_INPUT_BYTES:
+            return 413, {"error": "Combined source images must be no larger than 20 MB"}
+        sources.append((name, image_bytes))
+
+    if gallery_names:
+        gallery_items = {
+            item["name"]: item
+            for item in STORE.gallery(user_id)
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        }
+        for name in gallery_names:
+            if not isinstance(name, str) or not name or Path(name).name != name:
+                return 400, {"error": "Gallery image names must be plain filenames"}
+            item = gallery_items.get(name)
+            if item is None:
+                return 404, {"error": "Gallery image not found"}
+            if (item.get("meta") or {}).get("nsfw") is True and not nsfw_unlocked:
+                return 403, {"error": "Unlock NSFW images before converting them"}
+            image_path = _safe_image_path(name)
+            if image_path is None:
+                return 404, {"error": "Gallery image not found"}
+            try:
+                image_bytes = image_path.read_bytes()
+            except OSError:
+                return 404, {"error": "Gallery image not found"}
+            total_input_bytes += len(image_bytes)
+            if total_input_bytes > WEBP_MAX_INPUT_BYTES:
+                return 413, {"error": "Combined source images must be no larger than 20 MB"}
+            sources.append((name, image_bytes))
+
+    for asset_id in asset_ids:
+        if not isinstance(asset_id, str) or not re.fullmatch(r"[a-f0-9]{32}", asset_id):
+            return 400, {"error": "Asset ids must be valid Asset identifiers"}
+        asset = STORE.source_asset(asset_id, user_id)
+        if asset is None:
+            return 404, {"error": "Asset not found"}
+        image_path, _mime_type, source_name = asset
+        try:
+            image_bytes = image_path.read_bytes()
+        except OSError:
+            return 404, {"error": "Asset not found"}
+        total_input_bytes += len(image_bytes)
+        if total_input_bytes > WEBP_MAX_INPUT_BYTES:
+            return 413, {"error": "Combined source images must be no larger than 20 MB"}
+        sources.append((source_name, image_bytes))
+
+    try:
+        from png2webp import ConversionError, convert_bytes
+    except ImportError:
+        return 503, {
+            "error": "Studio's required WebP dependencies are not installed.",
+            "install_command": "python3 -m pip install -r requirements.txt",
+        }
+
+    used_names = set()
+    results = []
+    converted_files = []
+    total_output_bytes = 0
+    total_pixels = 0
+    for source_name, image_bytes in sources:
+        output_name = _webp_output_name(source_name, used_names)
+        remaining_pixels = WEBP_MAX_TOTAL_PIXELS - total_pixels
+        if remaining_pixels < 1:
+            results.append({
+                "source_name": source_name,
+                "output_name": None,
+                "converted": False,
+                "status": "error",
+                "reason": "Batch exceeds the 80-megapixel total limit",
+                "source_bytes": len(image_bytes),
+            })
+            continue
+        try:
+            result = convert_bytes(
+                image_bytes,
+                quality=quality,
+                mode=mode,
+                force=force,
+                max_pixels=min(WEBP_MAX_PIXELS, remaining_pixels),
+            )
+        except ConversionError as exc:
+            results.append({
+                "source_name": source_name,
+                "output_name": None,
+                "converted": False,
+                "status": "error",
+                "reason": str(exc),
+                "source_bytes": len(image_bytes),
+            })
+            continue
+
+        total_pixels += result.width * result.height
+        report_item = {
+            "source_name": source_name,
+            "output_name": output_name if result.converted else None,
+            "converted": result.converted,
+            "status": "converted" if result.converted else "skipped",
+            "mode": result.mode,
+            "source_bytes": result.source_size,
+            "output_bytes": result.output_size,
+            "savings_bytes": result.savings_bytes,
+            "savings_percent": round(result.savings_percent, 2),
+            "reason": result.reason,
+        }
+        results.append(report_item)
+        if result.converted and result.data is not None:
+            total_output_bytes += len(result.data)
+            if total_output_bytes > WEBP_MAX_OUTPUT_BYTES:
+                return 413, {"error": "Converted results exceed the 64 MB download limit"}
+            converted_files.append((output_name, result.data))
+
+    report = {
+        "mode": mode,
+        "quality": quality,
+        "force": force,
+        "converted_count": len(converted_files),
+        "skipped_count": sum(item["status"] == "skipped" for item in results),
+        "error_count": sum(item["status"] == "error" for item in results),
+        "results": results,
+    }
+    report_header = base64.b64encode(
+        json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    headers = {
+        "Cache-Control": "private, no-store",
+        "X-Studio-WebP-Report": report_header,
+    }
+
+    if len(sources) == 1 and converted_files:
+        output_name, image_bytes = converted_files[0]
+        headers["Content-Disposition"] = 'attachment; filename="%s"' % output_name
+        return 200, image_bytes, "image/webp", headers
+    if not converted_files:
+        return 200, report
+
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as bundle:
+        for output_name, image_bytes in converted_files:
+            bundle.writestr(output_name, image_bytes)
+        bundle.writestr(
+            "conversion-report.json",
+            json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+    archive_bytes = archive.getvalue()
+    if len(archive_bytes) > WEBP_MAX_OUTPUT_BYTES:
+        return 413, {"error": "Converted results exceed the 64 MB download limit"}
+    headers["Content-Disposition"] = 'attachment; filename="webp-conversions.zip"'
+    return 200, archive_bytes, "application/zip", headers
+
+
 def nsfw_marked(name):
     return STORE.is_nsfw(name)
 
@@ -2342,6 +2589,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, storage_payload())
         if path == "/api/system":
             return self._send(200, system_info())
+        if path == "/api/tools/webp/status":
+            return self._send(200, webp_converter_status())
         if path.startswith("/api/generation-references/"):
             parts = path.strip("/").split("/")
             if len(parts) != 4:
@@ -2411,7 +2660,7 @@ class Handler(BaseHTTPRequestHandler):
             thumbnail = path.startswith("/source-thumbnails/")
             prefix = "/source-thumbnails/" if thumbnail else "/source-assets/"
             asset_id = unquote(path[len(prefix):])
-            asset = STORE.source_asset(asset_id)
+            asset = STORE.source_asset(asset_id, current_user_id(self))
             if not asset:
                 return self._send(404, {"error": "Source image not found"})
             try:
@@ -2468,9 +2717,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/tools/webp/convert":
+            try:
+                content_length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self._send(400, {"error": "Invalid Content-Length"})
+            if content_length < 0:
+                return self._send(400, {"error": "Invalid Content-Length"})
+            if content_length > WEBP_MAX_BODY_BYTES:
+                return self._send(413, {"error": "Request is larger than 29 MB"})
         data = self._json_body()
         if not isinstance(data, dict):
             return self._send(400, {"error": "JSON body must be an object"})
+        if path == "/api/tools/webp/convert":
+            result = convert_webp_request(
+                data,
+                current_user_id(self),
+                nsfw_unlocked=nsfw_session_valid(self),
+            )
+            if len(result) == 4:
+                code, body, content_type, extra = result
+                return self._send(code, body, content_type, extra)
+            code, body = result
+            return self._send(code, body)
         if path == "/api/generate":
             code, body = start_job(data, current_user_id(self))
             return self._send(code, body)
@@ -2622,15 +2891,15 @@ OPENAPI_SPEC = {
     "info": {
         "title": "Local Image Studio API",
         "version": "1.0.0",
-        "description": (
-            "Local, unauthenticated API for the image generation studio. "
-            "Every action the generation form can do is available here, "
-            "including the persistent generation queue: submit jobs, poll "
-            "status, cancel, reorder, retry (optionally with lower memory "
-            "load), dismiss retained failures, browse the gallery and "
-            "manage assets, prompt ideas, model visibility, notifications "
-            "and NSFW reveal. The spec is served from the studio itself "
-            "and updates whenever endpoints change."
+            "description": (
+                "Local, unauthenticated API for the image generation studio. "
+                "Every action the generation form can do is available here, "
+                "including the persistent generation queue: submit jobs, poll "
+                "status, cancel, reorder, retry (optionally with lower memory "
+                "load), dismiss retained failures, browse the gallery and "
+                "manage assets, prompt ideas, model visibility, notifications, "
+                "NSFW reveal and optional in-memory WebP conversion. The spec "
+                "is served from the studio itself and updates whenever endpoints change."
         ),
     },
     "servers": [{"url": "/", "description": "This studio"}],
@@ -2730,8 +2999,27 @@ OPENAPI_SPEC = {
             "get": {"summary": "List uploaded reference assets", "operationId": "listAssets",
                     "responses": {"200": {"description": "Assets"}}},
             "post": {"summary": "Upload a reference asset", "operationId": "uploadAsset",
-                     "responses": {"200": {"description": "Asset"},
-                                   "201": {"description": "Created"}}}},
+                      "responses": {"200": {"description": "Asset"},
+                                    "201": {"description": "Created"}}}},
+        "/api/tools/webp/status": {"get": {
+            "summary": "Check whether Studio's built-in WebP converter is available",
+            "operationId": "getWebpConverterStatus",
+            "responses": {"200": {"description": "Converter capability and setup hint"}}}},
+        "/api/tools/webp/convert": {"post": {
+            "summary": "Convert uploaded images, saved Assets, or gallery images to WebP in memory",
+            "operationId": "convertWebpImages",
+            "requestBody": {"required": True, "content": {"application/json": {
+                "schema": {"$ref": "#/components/schemas/WebpConvertRequest"},
+            }}},
+            "responses": {
+                "200": {"description": "A WebP file, a ZIP with a conversion report, or a JSON report if nothing was converted",
+                        "content": {"image/webp": {}, "application/zip": {}, "application/json": {}}},
+                "400": {"description": "Invalid options or image request"},
+                "403": {"description": "A selected NSFW gallery image is locked"},
+                "404": {"description": "A selected gallery image or Asset is not found"},
+                "413": {"description": "Input or output exceeds the configured limit"},
+                "503": {"description": "Optional converter dependency is unavailable"},
+            }}},
         "/api/assets/delete": {"post": {"summary": "Delete an asset (keeps a tombstone)",
                                         "operationId": "deleteAsset",
                                         "responses": {"200": {"description": "Result"}}}},
@@ -2807,6 +3095,38 @@ OPENAPI_SPEC = {
         "RunIdRequest": {
             "type": "object", "required": ["run_id"],
             "properties": {"run_id": {"type": "string", "format": "uuid"}},
+        },
+        "WebpConvertRequest": {
+            "type": "object",
+            "properties": {
+                "files": {
+                    "type": "array", "maxItems": WEBP_MAX_INPUTS,
+                    "items": {"type": "object", "required": ["name", "data"],
+                              "properties": {"name": {"type": "string"},
+                                             "data": {"type": "string",
+                                                      "description": "PNG/JPEG data URL with base64-encoded bytes"}}},
+                },
+                "gallery_names": {
+                    "type": "array", "maxItems": WEBP_MAX_INPUTS,
+                    "items": {"type": "string"},
+                    "description": "Plain filenames of images in the current user's Studio gallery",
+                },
+                "asset_ids": {
+                    "type": "array", "maxItems": WEBP_MAX_INPUTS,
+                    "items": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+                    "description": "IDs of saved PNG/JPEG Assets in the current user's Asset library",
+                },
+                "quality": {"type": "integer", "minimum": 0, "maximum": 100, "default": 90},
+                "mode": {"type": "string", "enum": ["auto", "lossless", "lossy"], "default": "auto"},
+                "force": {"type": "boolean", "default": False},
+            },
+            "description": (
+                "At least one uploaded file, gallery name, or Asset id is required. "
+                "PNG/JPEG files may come from device uploads, saved Assets, or generated gallery images. "
+                "At most 20 images may be selected across all three source arrays. "
+                "The combined source limit is 20 MB and the request limit is 29 MB. "
+                "Successful single-image requests return image/webp; batches return ZIP."
+            ),
         },
         "GenerateRequest": {
             "type": "object", "required": ["model", "prompt"],
@@ -3052,9 +3372,41 @@ h1{font-size:18px;margin:0}h2{font-size:15px;margin:28px 24px 10px;color:var(--m
   .mini-app-option-content{min-width:0;flex:1}
   .icon-sprite{position:absolute;width:0;height:0;overflow:hidden}
   .ui-icon{display:block;width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-  .mini-app-icon .ui-icon{width:22px;height:22px}
-  .mini-app-status{display:inline-flex;align-items:center;gap:5px;margin-top:4px;padding:2px 7px;border-radius:99px;background:color-mix(in srgb,var(--accent) 12%,var(--panel));color:var(--accent);font-size:10px;font-weight:650}
-   .mini-app-progress{display:block;width:100%;height:4px;margin-top:6px;overflow:hidden;border-radius:99px;background:var(--line)}
+   .mini-app-icon .ui-icon{width:22px;height:22px}
+   .mini-app-status{display:inline-flex;align-items:center;gap:5px;margin-top:4px;padding:2px 7px;border-radius:99px;background:color-mix(in srgb,var(--accent) 12%,var(--panel));color:var(--accent);font-size:10px;font-weight:650}
+   #webp-converter-modal{display:flex;flex-direction:column;width:min(620px,calc(100vw - 32px));max-width:none;height:min(86vh,760px);max-height:86vh;overflow:hidden}
+   #webp-converter-modal .config-heading{flex:none}
+   #webp-converter-modal .webp-back{display:block;align-self:flex-start;width:max-content;flex:none;margin:-4px 0 8px;padding:0;border:0;background:transparent;color:var(--muted);font-size:12px;text-align:left}
+   #webp-converter-content{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:0 2px}
+   #webp-converter-footer{flex:none;margin:0 -20px -20px;padding:12px 20px calc(14px + env(safe-area-inset-bottom));border-top:1px solid var(--line);background:var(--panel);box-shadow:0 -8px 18px color-mix(in srgb,var(--text) 7%,transparent)}
+   #webp-converter-footer .buttons{align-items:center;margin:0}
+   #webp-convert{flex:1;min-width:120px;min-height:44px}
+   #webp-convert-status{flex:1}
+   #webp-progress-label{display:block;margin-bottom:6px;color:var(--muted);font-size:12px}
+   #webp-progress-label[hidden]{display:none}
+   #webp-progress{height:5px;margin:0 0 9px;overflow:hidden;border-radius:99px;background:var(--line)}
+   #webp-progress[hidden]{display:none}
+   #webp-progress-fill{display:block;width:0;height:100%;border-radius:inherit;background:var(--accent);transition:width .12s linear}
+   #webp-progress.is-indeterminate #webp-progress-fill{width:35%;animation:webp-progress-pulse 1.1s ease-in-out infinite alternate}
+   @keyframes webp-progress-pulse{to{transform:translateX(185%)}}
+   #webp-converter-modal .webp-intro,#webp-install-note{color:var(--muted);font-size:12px;line-height:1.5}
+   #webp-install-note{padding:10px;border:1px solid color-mix(in srgb,var(--accent) 35%,var(--line));border-radius:9px;background:color-mix(in srgb,var(--accent) 8%,var(--panel));color:var(--text)}
+   #webp-install-note code{font-size:11px;overflow-wrap:anywhere}
+   #webp-file-summary,#webp-convert-status{min-height:20px;color:var(--muted);font-size:12px}
+    #webp-change-selection{margin:-4px 0 10px}
+   #webp-settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+   #webp-settings label{margin-bottom:4px}
+   #webp-settings input[type=number],#webp-settings select{width:100%}
+   #webp-force-wrap{display:flex;align-items:center;gap:8px}
+   #webp-force-wrap input{width:auto;margin:0}
+   #webp-result-list{display:grid;gap:6px;margin:10px 0}
+   .webp-result-row{padding:8px 10px;border-radius:8px;background:var(--code);font-size:12px}
+   .webp-result-row small{display:block;margin-top:3px;color:var(--muted)}
+   #webp-download{display:inline-flex;align-items:center;justify-content:center;min-height:38px;margin:4px 0;padding:8px 12px;border:1px solid var(--accent);border-radius:8px;background:var(--accent);color:var(--accent-text);font-size:13px;font-weight:650;text-decoration:none}
+   #webp-download[hidden],#webp-install-note[hidden]{display:none}
+   #webp-converter-footer #webp-download{width:100%;margin:0 0 10px}
+   @media(max-width:700px){#webp-converter-modal{width:100%;height:82dvh;height:82svh;max-height:82dvh}#webp-settings{grid-template-columns:1fr}#webp-converter-footer{margin:0 -16px calc(-16px - env(safe-area-inset-bottom));padding:12px 16px calc(14px + env(safe-area-inset-bottom))}#webp-converter-footer .buttons{align-items:stretch;flex-direction:column}#webp-convert-status{width:100%}}
+    .mini-app-progress{display:block;width:100%;height:4px;margin-top:6px;overflow:hidden;border-radius:99px;background:var(--line)}
   .mini-app-progress[hidden],.mini-app-status[hidden]{display:none}
   .mini-app-progress-fill{display:block;height:100%;width:0;border-radius:inherit;background:var(--accent);transition:width .3s ease}
   .mini-app-progress.is-indeterminate .mini-app-progress-fill{width:35%;animation:mini-app-progress 1.2s ease-in-out infinite alternate}
@@ -3062,24 +3414,34 @@ h1{font-size:18px;margin:0}h2{font-size:15px;margin:28px 24px 10px;color:var(--m
   #generation-collection-list{display:grid;gap:4px;max-height:min(30vh,200px);overflow:auto;margin:8px 0}
   .generation-collection-option{width:100%;min-height:34px;padding:6px 8px;text-align:left;font-size:13px}
   .generation-collection-option[aria-pressed="true"]{border-color:color-mix(in srgb,var(--accent) 55%,var(--line));background:color-mix(in srgb,var(--accent) 12%,var(--panel));color:var(--text)}
-  #assets-modal{width:min(1100px,calc(100vw - 32px));max-width:none;max-height:88vh;overflow:auto}
-  #assets-toolbar{display:flex;gap:10px;align-items:center;margin:12px 0}
-  #assets-search{flex:1;min-width:100px}
-  #assets-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:12px}
-  .asset-card{position:relative;display:grid;gap:6px;min-width:0}
-  .asset-option{position:relative;display:grid;gap:7px;padding:8px;text-align:left}
-  .asset-option img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:9px;background:var(--code)}
-   .asset-option span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
-   .asset-option small{color:var(--muted);font-size:11px}
-   .asset-option:disabled{opacity:.62;cursor:not-allowed}
+  #assets-modal{display:flex;flex-direction:column;width:min(1100px,calc(100vw - 32px));max-width:none;height:min(88vh,900px);max-height:88vh;overflow:hidden}
+   #assets-modal>.config-heading,#media-library-description,#media-library-tabs,#assets-toolbar{flex:none}
+   #assets-grid-scroll{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain}
+   #assets-modal-footer{flex:none;margin:8px -20px -20px;padding:12px 20px calc(14px + env(safe-area-inset-bottom));border-top:1px solid var(--line);background:var(--panel);box-shadow:0 -8px 18px color-mix(in srgb,var(--text) 7%,transparent)}
+   #assets-modal-footer .buttons{margin:0}
+   #assets-modal-footer #assets-add-selected{flex:1;width:100%;min-height:44px}
+   #assets-status{min-height:18px;margin:0 0 8px;color:var(--muted);font-size:12px}
+   #assets-status:empty{display:none}
+   #assets-toolbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}
+   #assets-search{flex:1;min-width:100px}
+   #assets-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:12px}
+   #media-library-tabs{display:flex;gap:6px;margin:10px 0;overflow:auto}
+   #media-library-tabs button{white-space:nowrap}
+   #media-library-tabs button[aria-selected="true"]{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,var(--panel));color:var(--text)}
+   .media-card{position:relative;display:grid;gap:6px;min-width:0}
+   .media-option{position:relative;display:grid;gap:7px;padding:8px;text-align:left}
+   .media-option img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:9px;background:var(--code)}
+   .media-option span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+   .media-option small{color:var(--muted);font-size:11px}
+   .media-option:disabled{opacity:.62;cursor:not-allowed}
+   .media-option[aria-pressed="true"]{outline:2px solid var(--accent);outline-offset:1px}
+   .media-card .media-delete,.media-card .media-preview{position:absolute;top:4px;right:4px;z-index:2;display:grid;width:30px;height:30px;place-items:center;padding:0;border:0;border-radius:50%;background:rgba(0,0,0,.68);color:#fff}
+   .media-card .media-preview{right:40px}
+   .media-card .media-delete:hover{background:var(--bad);color:#fff}
+   .media-card .media-preview:hover{background:var(--accent);color:var(--accent-text)}
+   .media-card .media-type{display:block;margin-top:2px;color:var(--muted);font-size:10px}
    #assets-generation-notice{margin:8px 0;padding:9px 11px;border:1px solid color-mix(in srgb,var(--accent) 35%,var(--line));border-radius:8px;background:color-mix(in srgb,var(--accent) 10%,var(--panel));color:var(--text);font-size:12px}
    #assets-generation-notice[hidden]{display:none}
-  .asset-option input{position:absolute;top:12px;left:12px;width:20px;height:20px}
-  .asset-option[aria-pressed="true"]{outline:2px solid var(--accent);outline-offset:1px}
-  .card .x,.asset-card .asset-delete,.asset-card .asset-preview{position:absolute;top:4px;right:4px;z-index:2;display:grid;width:30px;height:30px;place-items:center;padding:0;border:0;border-radius:50%;background:rgba(0,0,0,.68);color:#fff}
-  .asset-card .asset-preview{right:40px}
-  .card .x:hover,.asset-card .asset-delete:hover{background:var(--bad);color:#fff}
-  .asset-card .asset-preview:hover{background:var(--accent);color:var(--accent-text)}
   #source-preview-modal{position:fixed;inset:0;margin:0;display:none;width:100vw;max-width:none;height:100dvh;max-height:none;padding:max(12px,env(safe-area-inset-top)) 16px max(12px,env(safe-area-inset-bottom));overflow:hidden;border:0;border-radius:0;background:#101010;color:#fff}
   #source-preview-modal[open]{display:flex;flex-direction:column}
   #source-preview-modal::backdrop{background:#000}
@@ -3087,7 +3449,7 @@ h1{font-size:18px;margin:0}h2{font-size:15px;margin:28px 24px 10px;color:var(--m
   #source-preview-title{flex:1;min-width:0;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px}
   #source-preview-image{display:block;flex:1 1 auto;width:100%;height:auto;min-height:0;object-fit:contain}
   #source-preview-error{color:var(--bad)}
-  @media(max-width:700px){#assets-modal{position:fixed;inset:0;margin:0;width:100%;height:100dvh;max-height:100dvh;border:0;border-radius:0;padding:18px 14px calc(20px + env(safe-area-inset-bottom))}#assets-grid{grid-template-columns:repeat(2,minmax(0,1fr))}#source-preview-modal{padding:max(10px,env(safe-area-inset-top)) 10px max(10px,env(safe-area-inset-bottom))}}
+  @media(max-width:700px){#assets-modal{position:fixed;inset:0;margin:0;width:100%;height:100dvh;max-height:100dvh;border:0;border-radius:0;padding:max(18px,env(safe-area-inset-top)) 14px 0}#assets-modal-footer{margin:8px -14px 0;padding:10px 14px calc(14px + env(safe-area-inset-bottom))}#assets-grid{grid-template-columns:repeat(2,minmax(0,1fr))}#source-preview-modal{padding:max(10px,env(safe-area-inset-top)) 10px max(10px,env(safe-area-inset-bottom))}}
 label{display:block;font-size:13px;color:var(--muted);margin:0 0 12px}
 .field-title{display:flex;align-items:center;gap:6px}
  .info-button{display:inline-grid;place-items:center;width:20px;height:20px;padding:0;border:0;border-radius:50%;color:var(--muted);vertical-align:middle}
@@ -3305,14 +3667,6 @@ textarea{resize:vertical}
   #edit-model-empty{color:var(--muted);font-size:13px;padding:12px 4px}
   #add-image-source-modal{width:min(440px,calc(100vw - 32px))}
   #add-image-source-actions{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}
-  #gallery-image-modal{width:min(640px,calc(100vw - 32px));max-height:85vh;overflow:auto}
-  #gallery-image-modal input[type=search]{margin:8px 0}
-  #gallery-image-list{display:grid;gap:6px;max-height:52vh;overflow:auto;margin:10px 0}
-  .gallery-image-option{display:flex;align-items:center;gap:10px;padding:6px;text-align:left}
-  .gallery-image-option img{width:52px;height:52px;flex:none;object-fit:cover;border-radius:6px}
-  .gallery-image-option input{width:auto;margin:0}
-  .gallery-image-option span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  #gallery-image-status{min-height:18px;color:var(--bad);font-size:13px}
 .row2{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
 .cfg-value-label{font-size:13px;font-weight:700;font-variant-numeric:tabular-nums}
 .cfg-default-note{margin-left:8px;color:var(--muted);font-size:11px;font-weight:400}
@@ -3493,7 +3847,7 @@ button:disabled{opacity:.45;cursor:default}
    @starting-style{#lightbox:not([hidden]) figure,#lightbox.show-info #lb-details{opacity:0;translate:0 12px}}
    #lb-toast{position:absolute;bottom:max(24px,env(safe-area-inset-bottom));left:50%;translate:-50% 0;z-index:6;padding:8px 14px;border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--good);box-shadow:0 4px 16px #0005;pointer-events:none}
    #lb-toast:empty{display:none}
-   .lb-actions-trigger{display:grid;place-items:center;width:58px;height:44px;padding:0;border:1px solid #ffffff99;border-radius:12px;background:#181820d9;color:#fff;font-size:20px;line-height:1}
+    .lb-actions-trigger{display:grid;place-items:center;width:44px;height:44px;padding:0;border:1px solid #ffffff99;border-radius:50%;background:#181820d9;color:#fff;font-size:24px;line-height:1}
    .lb-actions-trigger:hover{background:#181820}
    #lb-actions-modal{width:min(380px,calc(100vw - 32px));max-height:min(80vh,560px);overflow:auto}
    #lb-actions-modal h2{margin:0 44px 14px 0;font-size:18px}
@@ -3686,6 +4040,7 @@ button:disabled{opacity:.45;cursor:default}
   <symbol id="lucide-star" viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9L12 3Z"/></symbol>
   <symbol id="lucide-heart" viewBox="0 0 24 24"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78Z"/></symbol>
  <symbol id="lucide-layout-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+ <symbol id="lucide-images" viewBox="0 0 24 24"><path d="M2 7V5a2 2 0 0 1 2-2h13"/><rect x="5" y="6" width="17" height="15" rx="2"/><circle cx="10" cy="11" r="1.5"/><path d="m22 16-5-5L8 20"/></symbol>
  <symbol id="lucide-check" viewBox="0 0 24 24"><path d="m20 6-11 11-5-5"/></symbol>
  <symbol id="lucide-pencil" viewBox="0 0 24 24"><path d="m16 4 4 4"/><path d="M4 20h4l11-11a2.8 2.8 0 0 0-4-4L4 16v4Z"/></symbol>
  <symbol id="lucide-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol>
@@ -3899,13 +4254,38 @@ button:disabled{opacity:.45;cursor:default}
   </dialog>
   <dialog id="mini-apps-modal" aria-labelledby="mini-apps-heading">
      <div class="config-heading"><h2 id="mini-apps-heading">Mini apps</h2><button id="mini-apps-close" class="modal-close-icon" type="button" aria-label="Close Mini apps" title="Close"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-x"/></svg></button></div>
-     <ul id="mini-app-list">
-       <li><button id="mini-app-generation" class="mini-app-option" type="button"><span class="mini-app-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><use href="#lucide-image-plus"/></svg></span><span class="mini-app-option-content"><strong>Generate image</strong><small>Write a prompt and create an image</small><span id="mini-app-generation-status" class="mini-app-status" hidden></span><span id="mini-app-generation-progress" class="mini-app-progress" role="progressbar" aria-label="Image generation progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><span id="mini-app-generation-progress-fill" class="mini-app-progress-fill"></span></span></span></button></li>
-       <li><button id="mini-app-assets" class="mini-app-option" type="button"><span class="mini-app-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><use href="#lucide-folder-open"/></svg></span><span><strong>Assets</strong><small>Browse uploaded reference images</small></span></button></li>
-       <li><button id="mini-app-prompts" class="mini-app-option" type="button"><span class="mini-app-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><use href="#lucide-sparkles"/></svg></span><span><strong>Prompt ideas</strong><small>Save and reuse ideas from your prompt vault</small></span></button></li>
-       <li><button id="mini-app-lock" class="mini-app-option" type="button"><span class="mini-app-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><use href="#lucide-lock-keyhole"/></svg></span><span><strong>Lock screen</strong><small>Hide the studio while you step away</small></span></button></li>
-    </ul>
-  </dialog>
+      <ul id="mini-app-list">
+        <li><button id="mini-app-generation" class="mini-app-option" type="button"><span class="mini-app-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><use href="#lucide-image-plus"/></svg></span><span class="mini-app-option-content"><strong>Generate image</strong><small>Write a prompt and create an image</small><span id="mini-app-generation-status" class="mini-app-status" hidden></span><span id="mini-app-generation-progress" class="mini-app-progress" role="progressbar" aria-label="Image generation progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><span id="mini-app-generation-progress-fill" class="mini-app-progress-fill"></span></span></span></button></li>
+        <li><button id="mini-app-assets" class="mini-app-option" type="button"><span class="mini-app-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><use href="#lucide-folder-open"/></svg></span><span><strong>Assets</strong><small>Browse uploaded reference images</small></span></button></li>
+        <li><button id="mini-app-webp" class="mini-app-option" type="button"><span class="mini-app-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><use href="#lucide-images"/></svg></span><span><strong>Convert to WebP</strong><small>Compress PNG/JPEG images and download the results</small><span id="mini-app-webp-status" class="mini-app-status" hidden></span></span></button></li>
+        <li><button id="mini-app-prompts" class="mini-app-option" type="button"><span class="mini-app-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><use href="#lucide-sparkles"/></svg></span><span><strong>Prompt ideas</strong><small>Save and reuse ideas from your prompt vault</small></span></button></li>
+        <li><button id="mini-app-lock" class="mini-app-option" type="button"><span class="mini-app-icon" aria-hidden="true"><svg class="ui-icon" viewBox="0 0 24 24"><use href="#lucide-lock-keyhole"/></svg></span><span><strong>Lock screen</strong><small>Hide the studio while you step away</small></span></button></li>
+     </ul>
+   </dialog>
+    <dialog id="webp-converter-modal" aria-labelledby="webp-converter-heading">
+      <div class="config-heading"><h2 id="webp-converter-heading">Convert to WebP</h2><button id="webp-converter-close" class="modal-close-icon" type="button" aria-label="Close WebP converter" title="Close"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-x"/></svg></button></div>
+      <button id="webp-converter-back" class="webp-back" type="button">← Back</button>
+      <div id="webp-converter-content">
+        <p class="webp-intro">Conversion uses the selected media in the shared library. Originals are unchanged; converted files are downloads, not added to the gallery.</p>
+        <p id="webp-install-note" role="status" aria-live="polite" hidden></p>
+        <p id="webp-file-summary" aria-live="polite">No images selected.</p>
+       <button id="webp-change-selection" type="button">Change selection</button>
+     <div id="webp-settings">
+       <label for="webp-mode">Encoding mode<select id="webp-mode"><option value="auto">Automatic — keep the smaller result</option><option value="lossless">Lossless only</option><option value="lossy">Lossy only</option></select></label>
+       <label for="webp-quality">Lossy quality (0–100)<input id="webp-quality" type="number" min="0" max="100" step="1" value="90"></label>
+       <label id="webp-force-wrap"><input id="webp-force" type="checkbox"> Keep WebP even if larger</label>
+       <span></span>
+      </div>
+      <p class="webp-intro">Automatic mode tries lossless and lossy encoding, then picks the smaller file. By default, images that would get larger are skipped. Limit: 20 images, 20 MB of source files, 40 megapixels per image, and 80 megapixels per batch.</p>
+      <div id="webp-result-list" aria-live="polite"></div>
+      </div>
+      <div id="webp-converter-footer">
+        <a id="webp-download" class="button" href="#" hidden>Download converted image</a>
+        <span id="webp-progress-label" role="status" aria-live="polite" hidden></span>
+        <div id="webp-progress" class="webp-progress" role="progressbar" aria-label="WebP conversion and download progress" aria-valuemin="0" aria-valuemax="100" hidden><span id="webp-progress-fill"></span></div>
+        <div class="buttons"><button id="webp-convert" class="primary" type="button">Convert</button><span id="webp-convert-status" role="status" aria-live="polite"></span></div>
+      </div>
+    </dialog>
  <h2 id="gallery-heading">Gallery</h2>
 <details id="gallery-filters">
 <summary><span>Gallery filters &amp; tools</span><span id="gallery-summary" aria-live="polite"></span></summary>
@@ -3952,7 +4332,7 @@ button:disabled{opacity:.45;cursor:default}
       <button id="lb-info-open" class="lb-image-action" type="button" aria-label="Image information" title="Image information">ⓘ</button>
       <button id="lb-featured" class="lb-image-action" type="button" aria-pressed="false" aria-label="Like image" title="Like image"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-heart"/></svg></button>
       <button id="lb-favorite" class="lb-image-action" type="button" aria-pressed="false" aria-label="Add to favorites" title="Add to favorites"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-star"/></svg></button>
-      <button id="lb-actions-open" class="lb-actions-trigger" type="button" aria-label="More image actions" title="More actions">⋯</button>
+       <button id="lb-actions-open" class="lb-actions-trigger" type="button" aria-label="More image actions" title="More actions">⋮</button>
   </div></figure>
   <aside id="lb-details" aria-label="Image details">
     <h2>Image details</h2>
@@ -3989,6 +4369,7 @@ button:disabled{opacity:.45;cursor:default}
   <div id="lb-actions-list">
     <button id="lb-edit-open" type="button"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-pencil"/></svg><span>Edit image…</span></button>
     <button id="lb-settings" type="button"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-settings"/></svg><span>Use prompt &amp; settings</span></button>
+    <button id="lb-webp" type="button"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-images"/></svg><span>Convert to WebP</span></button>
     <button id="lb-nsfw" type="button"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-eye"/></svg><span>Mark NSFW</span></button>
     <button id="lb-delete" type="button"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-trash"/></svg><span>Delete image</span></button>
   </div>
@@ -4014,28 +4395,34 @@ button:disabled{opacity:.45;cursor:default}
 <dialog id="add-image-source-modal" aria-labelledby="add-image-source-title">
   <button class="modal-close-icon" type="button" data-close-dialog aria-label="Close image source options" title="Close"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-x"/></svg></button>
   <h2 id="add-image-source-title">Add reference images</h2>
-  <p>Upload a new Asset, reuse one from your library, or choose a generated image.</p>
-  <div id="add-image-source-actions"><button id="add-from-device" type="button">Upload new Asset…</button><button id="add-from-assets" type="button">Choose from Assets…</button><button id="add-from-gallery" type="button">Choose from gallery…</button><button id="open-all-assets" type="button">View all Assets</button></div>
+  <p>Browse saved Assets and generated images in one library, or upload a new reference.</p>
+  <div id="add-image-source-actions"><button id="add-from-device" type="button">Upload new Asset…</button><button id="browse-media" type="button">Browse media library…</button></div>
   <button id="add-image-source-close" type="button">Cancel</button>
 </dialog>
-<dialog id="gallery-image-modal" aria-labelledby="gallery-image-title">
-  <button class="modal-close-icon" type="button" data-close-dialog aria-label="Close gallery picker" title="Close"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-x"/></svg></button>
-  <h2 id="gallery-image-title">Choose from gallery</h2>
-  <label for="gallery-image-search">Search images</label>
-  <input id="gallery-image-search" type="search" placeholder="Search prompts, models, or filenames…">
-  <div id="gallery-image-list"></div>
-  <p id="gallery-image-status" aria-live="polite"></p>
-  <div class="buttons"><button id="gallery-image-add" type="button" class="primary">Add selected</button><button id="gallery-image-cancel" type="button">Cancel</button></div>
-</dialog>
  <dialog id="assets-modal" aria-labelledby="assets-title" tabindex="-1">
-   <h2 id="assets-title">Assets</h2>
-   <p>Uploaded reference images, separate from generated images in the gallery.</p>
-   <div id="assets-toolbar"><input id="assets-search" type="search" placeholder="Search Assets…" aria-label="Search Assets"><button id="assets-upload" type="button">Upload Asset…</button></div>
+   <div class="config-heading"><h2 id="assets-title">Media library</h2><button id="assets-close" class="modal-close-icon" type="button" aria-label="Close media library" title="Close"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-x"/></svg></button></div>
+   <p id="media-library-description">Browse saved reference Assets and generated images in one place.</p>
+   <div id="media-library-tabs" role="tablist" aria-label="Media source">
+     <button type="button" role="tab" id="media-tab-all" aria-selected="true" data-media-filter="all">All media</button>
+     <button type="button" role="tab" id="media-tab-assets" aria-selected="false" data-media-filter="asset">Assets</button>
+     <button type="button" role="tab" id="media-tab-gallery" aria-selected="false" data-media-filter="gallery">Generated</button>
+     <button type="button" role="tab" id="media-tab-device" aria-selected="false" data-media-filter="device" hidden>Device</button>
+   </div>
+   <div id="assets-toolbar">
+     <input id="assets-search" type="search" placeholder="Search names and prompts…" aria-label="Search media library">
+     <button id="assets-upload" type="button">Upload Asset…</button>
+     <button id="media-device-upload" type="button" hidden>Choose device images…</button>
+     <input id="media-device-files" type="file" accept=".png,.jpg,.jpeg,image/png,image/jpeg" multiple hidden>
+   </div>
+   <div id="assets-grid-scroll">
    <div id="assets-grid"></div>
+   </div>
+   <div id="assets-modal-footer">
    <p id="assets-generation-notice" role="status" aria-live="polite" hidden></p>
    <p id="assets-status" role="status" aria-live="polite"></p>
-   <div class="buttons"><button id="assets-add-selected" type="button" class="primary">Add selected Assets</button><button id="assets-close" class="modal-close-icon" type="button" aria-label="Close Assets" title="Close"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-x"/></svg></button></div>
-</dialog>
+   <div class="buttons"><button id="assets-add-selected" type="button" class="primary">Use selected images</button></div>
+   </div>
+ </dialog>
 <dialog id="source-preview-modal" aria-labelledby="source-preview-title">
   <div id="source-preview-head"><button id="asset-preview-info-back" type="button" hidden>← Back to image</button><h2 id="source-preview-title">Asset preview</h2><button id="asset-preview-info-open" type="button" aria-label="Asset information">ⓘ</button><button id="asset-preview-favorite" type="button" aria-pressed="false">☆ <span id="asset-preview-favorite-count">0</span></button><button id="source-preview-close" class="modal-close-icon" type="button" aria-label="Close Asset preview" title="Close"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#lucide-x"/></svg></button></div>
   <img id="source-preview-image" alt="">
@@ -4102,7 +4489,8 @@ function iconMarkup(name){
   return '<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href="#lucide-'+name+'"/></svg>';
 }
 ['mini-apps-modal','lb-actions-modal','edit-model-modal','prompt-vault-modal',
- 'nsfw-reveal-modal','nsfw-unlock-modal','add-image-source-modal','gallery-image-modal']
+ 'nsfw-reveal-modal','nsfw-unlock-modal','add-image-source-modal',
+ 'webp-converter-modal']
   .forEach(id=>$(id)?.classList.add('studio-drawer'));
 const overlayExitTimers=new WeakMap();
 const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)');
@@ -5608,7 +5996,8 @@ $('add-from-device').addEventListener('click',()=>{
   closeStudioModal($('add-image-source-modal'));
   $('image').click();
 });
-const assetPickerSelection=new Set();
+const mediaLibrarySelection=new Set();
+let mediaLibraryPurpose='generation',mediaLibraryFilter='all',mediaDeviceFiles=[];
 let sourceAssetItems=[];
 let assetsOpenedFromGeneration=false;
 let assetsRouteActive=false;
@@ -5632,16 +6021,23 @@ async function refreshAssetGenerationState(){
 function syncAssetPickerAvailability(){
   const running=lastState==='running';
   const notice=$('assets-generation-notice');
-  $('assets-add-selected').textContent=modelImageLimit()===1&&editFiles.length&&assetPickerSelection.size
-    ?'Replace reference image'
-    :'Add selected Assets ('+assetPickerSelection.size+')';
-  notice.hidden=!running&&!assetGenerationStatusUnavailable;
+  if(!notice)return;
+  const selected=mediaLibrarySelection.size;
+  const isWebp=mediaLibraryPurpose==='webp';
+  $('assets-add-selected').textContent=isWebp
+    ?'Continue to WebP settings ('+(selected+mediaDeviceFiles.length)+')'
+    :modelImageLimit()===1&&editFiles.length&&selected
+      ?'Replace reference image'
+      :'Add selected as references ('+selected+')';
+  notice.hidden=isWebp||(!running&&!assetGenerationStatusUnavailable);
   notice.textContent=running
     ?'A generation is running. You can browse or upload Assets, but cannot add references until it finishes.'
     :'Could not confirm generation status. Try again before adding references.';
-  $('assets-add-selected').disabled=running||assetGenerationStatusUnavailable||!assetPickerSelection.size;
-  $('assets-grid').querySelectorAll('.asset-option').forEach(button=>{
-    button.disabled=running;
+  $('assets-add-selected').disabled=isWebp
+    ?selected+mediaDeviceFiles.length===0
+    :running||assetGenerationStatusUnavailable||!selected;
+  $('assets-grid').querySelectorAll('.media-option').forEach(button=>{
+    button.disabled=button.dataset.selectable!=='true'||(!isWebp&&running);
   });
 }
 function generationRunningNotice(){
@@ -5652,7 +6048,12 @@ function generationRunningNotice(){
 function fileAsDataUrl(file){
   return new Promise((resolve,reject)=>{
     const reader=new FileReader();
-    reader.onload=()=>resolve(reader.result);
+    reader.onload=()=>{
+      const extension=file.name.split('.').pop().toLowerCase();
+      const mime=file.type==='image/png'||file.type==='image/jpeg'
+        ?file.type:extension==='png'?'image/png':'image/jpeg';
+      resolve(String(reader.result||'').replace(/^data:[^;,]+;base64,/,'data:'+mime+';base64,'));
+    };
     reader.onerror=()=>reject(reader.error||new Error('Could not read image'));
     reader.readAsDataURL(file);
   });
@@ -5728,115 +6129,273 @@ async function addUploadedAssets(files){
   }
 }
 async function loadSourceAssets(){
-  const result=await api('/api/assets');
-  if(result.error)throw new Error(result.error);
-  sourceAssetItems=Array.isArray(result.items)?result.items:[];
+  const [assets,gallery]=await Promise.all([api('/api/assets'),api('/api/gallery')]);
+  if(assets.error)throw new Error(assets.error);
+  sourceAssetItems=Array.isArray(assets.items)?assets.items:[];
+  galleryItems=Array.isArray(gallery)?gallery:[];
+}
+function mediaItemKey(item){
+  return item.type==='asset'?'asset:'+item.id:
+    item.type==='device'?'device:'+item.index:'gallery:'+item.name;
+}
+function mediaItemSupportedForWebp(item){
+  const name=String(item.name||'').toLowerCase();
+  const mime=String(item.mime_type||'').toLowerCase();
+  const expected=name.endsWith('.png')?'image/png':
+    (name.endsWith('.jpg')||name.endsWith('.jpeg'))?'image/jpeg':'';
+  return Boolean(expected)&&(!mime||mime===expected);
+}
+function mediaMimeFromName(name){
+  const lower=String(name||'').toLowerCase();
+  return lower.endsWith('.png')?'image/png':
+    (lower.endsWith('.jpg')||lower.endsWith('.jpeg'))?'image/jpeg':'';
+}
+function mediaLibraryItems(){
+  const assets=sourceAssetItems.map(item=>({...item,type:'asset'}));
+  const gallery=galleryItems.map(item=>({
+    ...item,type:'gallery',mime_type:mediaMimeFromName(item.name),available:true,
+    thumbnail_url:galleryThumbnailUrl(item.name,item.meta?.nsfw===true),
+  }));
+  const device=mediaLibraryPurpose==='webp'
+    ?mediaDeviceFiles.map((file,index)=>({
+      type:'device',index,name:file.name,mime_type:file.type,available:true,
+      byte_size:file.size,thumbnail_url:null,file,
+    }))
+    :[];
+  return [...assets,...gallery,...device];
 }
 function renderAssetsLibrary(){
   const host=$('assets-grid'),query=$('assets-search').value.trim().toLocaleLowerCase();
-  const matches=sourceAssetItems.filter(asset=>
-    (asset.name+' '+asset.mime_type).toLocaleLowerCase().includes(query));
+  if(!nsfwUnlocked){
+    galleryItems.filter(item=>item.meta?.nsfw===true)
+      .forEach(item=>mediaLibrarySelection.delete('gallery:'+item.name));
+  }
+  const items=mediaLibraryItems();
+  const matches=items.filter(item=>{
+    if(mediaLibraryFilter!=='all'&&mediaLibraryFilter!==item.type)return false;
+    if(item.type==='gallery'&&item.meta?.nsfw===true&&!nsfwUnlocked)return false;
+    return [item.name,item.mime_type,item.meta?.prompt,item.meta?.model_name]
+      .filter(Boolean).join(' ').toLocaleLowerCase().includes(query);
+  });
+  mediaLibraryObjectUrls.forEach(url=>URL.revokeObjectURL(url));
+  mediaLibraryObjectUrls=[];
   host.replaceChildren();
-  for(const asset of matches){
-    const card=document.createElement('article');card.className='asset-card';
+  for(const item of matches){
+    const key=mediaItemKey(item),isAsset=item.type==='asset',isGallery=item.type==='gallery';
+    const locked=isGallery&&item.meta?.nsfw===true&&!nsfwUnlocked;
+    const supported=mediaLibraryPurpose!=='webp'||mediaItemSupportedForWebp(item);
+    const available=item.available!==false;
+    const card=document.createElement('article');card.className='media-card';
     const button=document.createElement('button');
-    button.type='button';button.className='asset-option';
-    button.disabled=lastState==='running'||assetGenerationStatusUnavailable;
-    button.setAttribute('aria-pressed',String(assetPickerSelection.has(asset.id)));
-    const image=document.createElement('img');image.loading='lazy';
-    image.alt=asset.name;
-    image.dataset.originalUrl=asset.url;
-    image.addEventListener('error',()=>{
-      if(image.dataset.fallbackTried!=='true'){
-        image.dataset.fallbackTried='true';
-        image.src=asset.url;
-        return;
-      }
-      image.hidden=true;
-      detail.textContent='Preview unavailable · '+(asset.available?formatBytes(asset.byte_size):'File unavailable')
-        +(asset.use_count?' · used '+asset.use_count+'×':'');
-    });
-    image.src=asset.thumbnail_url;
-    const name=document.createElement('span');name.textContent=asset.name;name.title=asset.name;
+    button.type='button';button.className='media-option';
+    button.dataset.selectable=String(available&&supported&&!locked);
+    button.dataset.available=String(available);
+    button.disabled=!available||!supported||locked||
+      (mediaLibraryPurpose!=='webp'&&(lastState==='running'||assetGenerationStatusUnavailable));
+    button.setAttribute('aria-pressed',String(mediaLibrarySelection.has(key)));
+    const image=document.createElement('img');image.loading='lazy';image.alt='';
+    if(item.type==='device'){
+      const url=URL.createObjectURL(item.file);mediaLibraryObjectUrls.push(url);image.src=url;
+    }else if(item.thumbnail_url)image.src=item.thumbnail_url;
+    const name=document.createElement('span');name.textContent=item.name;name.title=item.name;
     const detail=document.createElement('small');
-    detail.textContent=(asset.available?formatBytes(asset.byte_size):'File unavailable')
-      +(asset.use_count?' · used '+asset.use_count+'×':'');
+    const typeLabel=isAsset?'Asset':isGallery?'Generated':'Device upload';
+    const restriction=locked?'NSFW · unlock to select':
+      !available?'Unavailable':
+      !supported?((item.mime_type==='image/webp'||item.name.toLowerCase().endsWith('.webp'))?'WebP · not convertible':'Unsupported format · PNG/JPEG only'):'';
+    const description=restriction||(isGallery
+      ?(mediaMimeFromName(item.name).replace('image/','').toUpperCase()||'Generated image')
+      :formatBytes(item.byte_size));
+    detail.textContent=[typeLabel,description].filter(Boolean).join(' · ');
+    detail.className='media-type';
     button.append(image,name,detail);
-      button.addEventListener('click',()=>{
-        if(lastState==='running'||assetGenerationStatusUnavailable){
-          syncAssetPickerAvailability();
-          return;
-        }
-        if(assetPickerSelection.has(asset.id))assetPickerSelection.delete(asset.id);
-         else{
-           if(modelImageLimit()===1){
-             assetPickerSelection.clear();
-             host.querySelectorAll('.asset-option[aria-pressed="true"]').forEach(option=>option.setAttribute('aria-pressed','false'));
-           }
-           assetPickerSelection.add(asset.id);
-         }
-        button.setAttribute('aria-pressed',String(assetPickerSelection.has(asset.id)));
-        syncAssetPickerAvailability();
-      });
-     const preview=document.createElement('button');
-     preview.type='button';preview.className='asset-preview';
-     preview.title='Preview Asset';preview.setAttribute('aria-label','Preview Asset '+asset.name);
-     preview.innerHTML=iconMarkup('eye');
-     preview.disabled=!asset.available;
-     preview.addEventListener('click',()=>openSourceAssetPreview(asset.id,asset.name));
-     const remove=document.createElement('button');
-     remove.type='button';remove.className='asset-delete delete-overlay';remove.title='Delete Asset';
-     remove.setAttribute('aria-label','Delete Asset '+asset.name);
-     remove.innerHTML=iconMarkup('trash');
-     remove.addEventListener('click',async()=>{
-       if(!confirmMediaDelete('Asset',asset.name,asset.use_count))return;
-      remove.disabled=true;
-      try{
-        const result=await api('/api/assets/delete',{id:asset.id});
-        if(result.error)throw new Error(result.error);
-        sourceAssetItems=sourceAssetItems.filter(item=>item.id!==asset.id);
-        assetPickerSelection.delete(asset.id);
-        $('assets-status').textContent='Asset deleted. Generated results and their history were kept.';
-        renderAssetsLibrary();
-        await loadGallery();
-      }catch(error){
-        remove.disabled=false;
-        $('assets-status').textContent=error.message||'Could not delete Asset.';
+    button.addEventListener('click',()=>{
+      if(mediaLibraryPurpose!=='webp'&&(lastState==='running'||assetGenerationStatusUnavailable)){
+        syncAssetPickerAvailability();return;
       }
+      if(mediaLibrarySelection.has(key))mediaLibrarySelection.delete(key);
+      else{
+        if(mediaLibraryPurpose==='generation'&&modelImageLimit()===1){
+          mediaLibrarySelection.clear();
+        }
+        mediaLibrarySelection.add(key);
+      }
+      button.setAttribute('aria-pressed',String(mediaLibrarySelection.has(key)));
+      syncAssetPickerAvailability();
     });
-     card.append(button,preview,remove);
+    card.append(button);
+    if(isAsset){
+      const preview=document.createElement('button');
+      preview.type='button';preview.className='media-preview';preview.title='Preview Asset';
+      preview.setAttribute('aria-label','Preview Asset '+item.name);
+      preview.innerHTML=iconMarkup('eye');preview.disabled=!available;
+      preview.addEventListener('click',()=>openSourceAssetPreview(item.id,item.name));
+      const remove=document.createElement('button');
+      remove.type='button';remove.className='media-delete delete-overlay';remove.title='Delete Asset';
+      remove.setAttribute('aria-label','Delete Asset '+item.name);remove.innerHTML=iconMarkup('trash');
+      remove.addEventListener('click',async()=>{
+        if(!confirmMediaDelete('Asset',item.name,item.use_count))return;
+        remove.disabled=true;
+        try{
+          const result=await api('/api/assets/delete',{id:item.id});
+          if(result.error)throw new Error(result.error);
+          sourceAssetItems=sourceAssetItems.filter(asset=>asset.id!==item.id);
+          mediaLibrarySelection.delete(key);
+          $('assets-status').textContent='Asset deleted. Generated results and their history were kept.';
+          renderAssetsLibrary();await loadGallery();
+        }catch(error){
+          remove.disabled=false;$('assets-status').textContent=error.message||'Could not delete Asset.';
+        }
+      });
+      card.append(preview,remove);
+    }else if(isGallery){
+      const preview=document.createElement('button');
+      preview.type='button';preview.className='media-preview';preview.title='Open generated image';
+      preview.setAttribute('aria-label','Open generated image '+item.name);
+      preview.innerHTML=iconMarkup('eye');preview.disabled=locked;
+      preview.addEventListener('click',()=>{
+        const index=galleryItems.findIndex(entry=>entry.name===item.name);
+        if(index<0)return;
+        closeStudioModal($('assets-modal'));lbIndex=index;renderLightbox();writeGalleryHash(item.name,true);
+      });
+      card.append(preview);
+    }
     host.appendChild(card);
   }
   if(!matches.length){
     const empty=document.createElement('p');
-    empty.textContent=query?'No Assets match your search.':'No Assets yet. Upload a reference image to build your library.';
+    empty.textContent=query?'No media matches your search.':'No images in this section yet.';
     host.appendChild(empty);
   }
   syncAssetPickerAvailability();
 }
-function openAssetsLibrary(updateRoute=false){
+let mediaLibraryObjectUrls=[];
+function openMediaLibrary(purpose='generation',updateRoute=false,preserveSelection=false){
+  mediaLibraryPurpose=purpose;
+  mediaLibraryFilter='all';
   $('assets-search').value='';
-  assetPickerSelection.clear();
+  if(!preserveSelection){
+    mediaLibrarySelection.clear();
+    mediaDeviceFiles=[];
+    $('media-device-files').value='';
+  }
   assetsOpenedFromGeneration=$('generation-modal').open;
   $('assets-status').textContent='';
   $('assets-generation-notice').hidden=true;
-  $('assets-add-selected').textContent='Add selected Assets (0)';
-  $('assets-grid').innerHTML='<p>Loading Assets…</p>';
+  $('assets-title').textContent=purpose==='webp'?'Select images to convert':'Media library';
+  $('assets-close').setAttribute('aria-label',purpose==='webp'?'Close image selection':'Close media library');
+  $('assets-close').title=purpose==='webp'?'Close image selection':'Close media library';
+  $('media-library-description').textContent=purpose==='webp'
+    ?'Choose supported PNG/JPEG images from Assets, generated images, or this device to convert to WebP.'
+    :'Select saved Assets or generated images to use as generation references.';
+  $('media-device-upload').hidden=purpose!=='webp';
+  $('assets-upload').hidden=purpose==='webp';
+  $('media-tab-device').hidden=purpose!=='webp';
+  document.querySelectorAll('#media-library-tabs [data-media-filter]').forEach(tab=>{
+    const selected=tab.dataset.mediaFilter===mediaLibraryFilter;
+    tab.setAttribute('aria-selected',String(selected));
+  });
+  $('assets-grid').innerHTML='<p>Loading media…</p>';
+  syncAssetPickerAvailability();
   openStudioModal($('assets-modal'));
   $('assets-modal').focus({preventScroll:true});
-  assetsRouteActive=updateRoute||location.hash==='#assets';
+  assetsRouteActive=purpose!=='webp'&&(updateRoute||location.hash==='#assets');
   if(updateRoute&&location.hash!=='#assets')history.pushState({assets:true},'','#assets');
-  loadSourceAssets().then(renderAssetsLibrary).catch(error=>{
-    $('assets-status').textContent=error.message||'Could not load Assets.';
+  loadSourceAssets().then(()=>{
+    if(!$('assets-modal').open)return;
+    renderAssetsLibrary();
+  }).catch(error=>{
+    $('assets-status').textContent=error.message||'Could not load the media library.';
   });
-  refreshAssetGenerationState().catch(()=>{});
+  if(purpose!=='webp')refreshAssetGenerationState().catch(()=>{});
 }
-$('add-from-assets').addEventListener('click',()=>{
-  openAssetsLibrary();
-});
-$('open-all-assets').addEventListener('click',()=>{
+function openAssetsLibrary(updateRoute=false){
+  openMediaLibrary('generation',updateRoute);
+}
+$('browse-media').addEventListener('click',()=>{
   closeStudioModal($('add-image-source-modal'));
-  openAssetsLibrary(true);
+  openMediaLibrary('generation');
+});
+$('media-tab-all').addEventListener('click',()=>setMediaLibraryFilter('all'));
+$('media-tab-assets').addEventListener('click',()=>setMediaLibraryFilter('asset'));
+$('media-tab-gallery').addEventListener('click',()=>setMediaLibraryFilter('gallery'));
+$('media-tab-device').addEventListener('click',()=>setMediaLibraryFilter('device'));
+function setMediaLibraryFilter(filter){
+  mediaLibraryFilter=filter;
+  document.querySelectorAll('#media-library-tabs [data-media-filter]').forEach(tab=>{
+    tab.setAttribute('aria-selected',String(tab.dataset.mediaFilter===filter));
+  });
+  renderAssetsLibrary();
+}
+$('media-device-upload').addEventListener('click',()=>$('media-device-files').click());
+$('media-device-files').addEventListener('change',()=>{
+  mediaDeviceFiles=[...$('media-device-files').files];
+  $('media-device-files').value='';
+  for(const key of [...mediaLibrarySelection])if(key.startsWith('device:'))mediaLibrarySelection.delete(key);
+  mediaDeviceFiles.forEach((_file,index)=>mediaLibrarySelection.add('device:'+index));
+  $('assets-status').textContent='';
+  renderAssetsLibrary();
+});
+$('assets-add-selected').addEventListener('click',async()=>{
+  if(mediaLibraryPurpose==='webp'){
+    const files=[...mediaLibrarySelection]
+      .filter(key=>key.startsWith('device:'))
+      .map(key=>mediaDeviceFiles[Number(key.slice(7))]).filter(Boolean);
+    const refs=[...mediaLibrarySelection].filter(key=>!key.startsWith('device:'));
+    if(!refs.length&&!files.length)return;
+    closeStudioModal($('assets-modal'));
+    openWebpConverter({selection:refs,files,returnToLibrary:true});
+    return;
+  }
+  try{
+    if(await refreshAssetGenerationState()==='running'){
+      generationRunningNotice();return;
+    }
+    const refs=[...mediaLibrarySelection];
+    if(!refs.length){$('assets-status').textContent='Select at least one image.';return;}
+    const combined=modelImageLimit()===1&&refs.length===1?[]:editFiles.slice();
+    for(const key of refs){
+      if(key.startsWith('asset:')){
+        const id=key.slice(6);
+        if(combined.some(file=>file.assetId===id))continue;
+        const asset=sourceAssetItems.find(item=>item.id===id);
+        if(!asset||!asset.available)throw new Error('A selected Asset is unavailable.');
+        const response=await fetch(asset.url);
+        if(!response.ok)throw new Error('Could not load '+asset.name);
+        const blob=await response.blob();
+        const file=new File([blob],asset.name,{type:blob.type||asset.mime_type});
+        file.assetId=asset.id;combined.push(file);
+      }else if(key.startsWith('gallery:')){
+        const name=key.slice(8);
+        if(combined.some(file=>file.gallerySourceName===name||file.name===name))continue;
+        const sourceItem=galleryItems.find(item=>item.name===name);
+        if(!sourceItem)throw new Error('A selected gallery image is unavailable.');
+        if(sourceItem.meta?.nsfw===true&&!nsfwUnlocked)throw new Error('Unlock NSFW images before using them.');
+        const response=await fetch(galleryOutputUrl(name,sourceItem.meta?.nsfw===true));
+        if(!response.ok)throw new Error('Could not load '+name);
+        const blob=await response.blob();
+        const file=new File([blob],name,{type:blob.type||'image/png'});
+        file.gallerySourceName=name;combined.push(file);
+      }
+    }
+    if(await refreshAssetGenerationState()==='running'){
+      generationRunningNotice();return;
+    }
+    const total=combined.reduce((sum,file)=>sum+file.size,0);
+    if(combined.length>modelImageLimit()||total>20*1024*1024){
+      $('assets-status').textContent='Selection exceeds the limit of '+modelImageLimit()+' images or 20 MB combined.';
+      return;
+    }
+    if($('generation-modal').classList.contains('is-complete'))resetCompletedGenerationView();
+    editFiles=combined;renderEditFiles();await saveEditDraft();
+    const returnToGeneration=!assetsOpenedFromGeneration;
+    closeStudioModal($('assets-modal'));closeStudioModal($('add-image-source-modal'));
+    assetsOpenedFromGeneration=false;
+    if(returnToGeneration)openGenerationModal();
+    $('warn').textContent='';
+  }catch(error){
+    $('assets-status').textContent=error.message||'Could not load selected media.';
+  }
 });
 $('assets-search').addEventListener('input',renderAssetsLibrary);
 $('assets-upload').addEventListener('click',()=>{
@@ -5844,6 +6403,8 @@ $('assets-upload').addEventListener('click',()=>{
 });
 $('assets-close').addEventListener('click',()=>closeStudioModal($('assets-modal')));
 $('assets-modal').addEventListener('close',()=>{
+  mediaLibraryObjectUrls.forEach(url=>URL.revokeObjectURL(url));
+  mediaLibraryObjectUrls=[];
   if(assetsRouteActive){
     assetsRouteActive=false;
     if(location.hash==='#assets')history.replaceState(null,'',location.pathname+location.search);
@@ -5864,111 +6425,6 @@ function syncAssetsRoute(){
 window.addEventListener('hashchange',syncAssetsRoute);
 window.addEventListener('popstate',syncAssetsRoute);
 if(location.hash==='#assets')openAssetsLibrary(false);
-$('assets-add-selected').addEventListener('click',async()=>{
-  try{
-    if(await refreshAssetGenerationState()==='running'){
-      generationRunningNotice();
-      return;
-    }
-    const ids=[...assetPickerSelection];
-    if(!ids.length){$('assets-status').textContent='Select at least one Asset.';return;}
-    const combined=modelImageLimit()===1&&ids.length===1?[]:editFiles.slice();
-    for(const id of ids){
-      if(combined.some(file=>file.assetId===id))continue;
-      const asset=sourceAssetItems.find(item=>item.id===id);
-      if(!asset||!asset.available)throw new Error('A selected Asset is unavailable.');
-      const response=await fetch(asset.url);
-      if(!response.ok)throw new Error('Could not load '+asset.name);
-      const blob=await response.blob();
-      const file=new File([blob],asset.name,{type:blob.type||asset.mime_type});
-      file.assetId=asset.id;
-      combined.push(file);
-    }
-    if(await refreshAssetGenerationState()==='running'){
-      generationRunningNotice();
-      return;
-    }
-    const total=combined.reduce((sum,file)=>sum+file.size,0);
-    if(combined.length>modelImageLimit()||total>20*1024*1024){
-      $('assets-status').textContent='Selection exceeds the limit of '+modelImageLimit()+' images or 20 MB combined.';
-      return;
-    }
-    if($('generation-modal').classList.contains('is-complete'))resetCompletedGenerationView();
-    editFiles=combined;
-    renderEditFiles();
-    await saveEditDraft();
-    const returnToGeneration=!assetsOpenedFromGeneration;
-    closeStudioModal($('assets-modal'));
-    closeStudioModal($('add-image-source-modal'));
-    assetsOpenedFromGeneration=false;
-    if(returnToGeneration)openGenerationModal();
-    $('warn').textContent='';
-  }catch(error){
-    $('assets-status').textContent=error.message||'Could not load selected Assets.';
-  }
-});
-let galleryPickerSelection=new Set();
-function renderGalleryImagePicker(){
-  const query=$('gallery-image-search').value.trim().toLocaleLowerCase();
-  const host=$('gallery-image-list');host.replaceChildren();
-  const matches=galleryItems.filter(item=>{
-    const meta=item.meta||{};
-    if(meta.nsfw===true&&!nsfwUnlocked)return false;
-    return [item.name,meta.prompt,meta.model_name,meta.model&&modelName(meta.model)]
-      .filter(Boolean).join(' ').toLocaleLowerCase().includes(query);
-  });
-  for(const item of matches){
-    const label=document.createElement('label');label.className='gallery-image-option';
-    const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.checked=galleryPickerSelection.has(item.name);
-    checkbox.addEventListener('change',()=>checkbox.checked?galleryPickerSelection.add(item.name):galleryPickerSelection.delete(item.name));
-    const image=document.createElement('img');image.loading='lazy';image.src=galleryThumbnailUrl(item.name,item.meta&&item.meta.nsfw===true);image.alt='';
-    const title=document.createElement('span');title.textContent=(item.meta&&item.meta.prompt)||item.name;title.title=item.name;
-    label.append(checkbox,image,title);host.appendChild(label);
-  }
-  if(!matches.length){const empty=document.createElement('p');empty.textContent=galleryItems.length?'No gallery images match your search.':'The gallery has no images yet.';host.appendChild(empty);}
-  $('gallery-image-add').textContent='Add selected ('+galleryPickerSelection.size+')';
-}
-$('add-from-gallery').addEventListener('click',()=>{
-  galleryPickerSelection.clear();
-  $('gallery-image-search').value='';
-  $('gallery-image-status').textContent='';
-  renderGalleryImagePicker();
-  openStudioModal($('gallery-image-modal'));
-});
-$('gallery-image-search').addEventListener('input',renderGalleryImagePicker);
-$('gallery-image-cancel').addEventListener('click',()=>closeStudioModal($('gallery-image-modal')));
-$('gallery-image-add').addEventListener('click',async()=>{
-  const names=[...galleryPickerSelection];
-  if(!names.length){$('gallery-image-status').textContent='Select at least one image.';return;}
-  const combined=editFiles.slice();
-  try{
-    for(const name of names){
-      if(combined.some(file=>file.gallerySourceName===name||file.name===name))continue;
-      const sourceItem=galleryItems.find(item=>item.name===name);
-      const response=await fetch(galleryOutputUrl(name,sourceItem&&sourceItem.meta&&sourceItem.meta.nsfw===true));
-      if(!response.ok)throw new Error('Could not load '+name);
-      const blob=await response.blob();
-      if(!blob.size)throw new Error('The selected image is empty: '+name);
-      const file=new File([blob],name,{type:blob.type||'image/png'});
-      file.gallerySourceName=name;
-      combined.push(file);
-    }
-    const total=combined.reduce((sum,file)=>sum+file.size,0);
-    const maxImages=modelImageLimit();
-    if(combined.length>maxImages||total>20*1024*1024){
-      $('gallery-image-status').textContent='Selection exceeds the limit of '+maxImages+' images or 20 MB combined.';
-      return;
-    }
-    editFiles=combined;
-    renderEditFiles();
-    await saveEditDraft();
-    closeStudioModal($('gallery-image-modal'));
-    closeStudioModal($('add-image-source-modal'));
-    $('warn').textContent='';
-  }catch(error){
-    $('gallery-image-status').textContent=error.message||'Could not load the selected gallery images.';
-  }
-});
 function renderEditFiles(){
   $('image-count').textContent=editFiles.length+'/'+modelImageLimit();
   const host=$('selected-images');host.innerHTML='';
@@ -6136,12 +6592,283 @@ $('mini-app-generation').addEventListener('click',()=>{
   openGenerationModal();
 });
 $('mini-app-assets').addEventListener('click',()=>{
+  closeMiniApps();
   openAssetsLibrary();
+});
+$('mini-app-webp').addEventListener('click',()=>{
+  closeMiniApps();
+  openWebpLibrary();
 });
 $('mini-app-prompts').addEventListener('click',openPromptVault);
 $('mini-app-lock').addEventListener('click',()=>{
   requestScreenLock();
 });
+let webpLocalFiles=[],webpSelectionRefs=[],webpReturnToLibrary=false,webpDownloadUrl=null;
+let webpSessionId=0,webpRequestId=0,webpAbortController=null;
+function clearWebpDownload(){
+  if(webpDownloadUrl)URL.revokeObjectURL(webpDownloadUrl);
+  webpDownloadUrl=null;
+  $('webp-download').hidden=true;
+  $('webp-download').removeAttribute('href');
+  $('webp-download').removeAttribute('download');
+  $('webp-download').textContent='Download converted image';
+}
+function hideWebpProgress(){
+  const progress=$('webp-progress');
+  progress.hidden=true;
+  progress.classList.remove('is-indeterminate');
+  progress.removeAttribute('aria-valuenow');
+  progress.removeAttribute('aria-valuetext');
+  $('webp-progress-fill').style.width='0';
+  $('webp-progress-label').hidden=true;
+  $('webp-progress-label').textContent='';
+}
+function showWebpProgress(message){
+  const progress=$('webp-progress');
+  progress.hidden=false;
+  progress.classList.add('is-indeterminate');
+  progress.removeAttribute('aria-valuenow');
+  progress.setAttribute('aria-valuetext',message);
+  $('webp-progress-fill').style.width='';
+  $('webp-progress-label').hidden=false;
+  $('webp-progress-label').textContent=message;
+}
+function updateWebpTransferProgress(loaded,total){
+  const progress=$('webp-progress');
+  progress.hidden=false;
+  $('webp-progress-label').hidden=false;
+  if(total>0){
+    const percent=Math.min(100,Math.round(loaded/total*100));
+    progress.classList.remove('is-indeterminate');
+    progress.setAttribute('aria-valuenow',String(percent));
+    progress.setAttribute('aria-valuetext','Preparing download · '+percent+'%');
+    $('webp-progress-fill').style.width=percent+'%';
+    $('webp-progress-label').textContent='Preparing download · '+percent+'%';
+  }else{
+    progress.classList.add('is-indeterminate');
+    progress.removeAttribute('aria-valuenow');
+    progress.setAttribute('aria-valuetext','Preparing download');
+    $('webp-progress-fill').style.width='';
+    $('webp-progress-label').textContent='Preparing download…';
+  }
+}
+function invalidateWebpSession(){
+  webpSessionId++;
+  webpRequestId++;
+  webpAbortController?.abort();
+  webpAbortController=null;
+  hideWebpProgress();
+  return webpSessionId;
+}
+function setWebpInstallNote(status){
+  const note=$('webp-install-note'),entryStatus=$('mini-app-webp-status');
+  const unavailable=!status||status.available!==true;
+  note.hidden=!unavailable;
+  entryStatus.hidden=!unavailable;
+  if(unavailable){
+    const reason=status?.reason||'Could not check Studio WebP support.';
+    const command=status?.install_command||'python3 -m pip install -r requirements.txt';
+    note.replaceChildren();
+    const message=document.createElement('span');
+    message.textContent=reason+' Install Studio dependencies in the same Python environment, then restart the server: ';
+    const code=document.createElement('code');code.textContent=command;
+    note.append(message,code);
+    entryStatus.textContent='Setup required';
+  }
+  $('webp-convert').disabled=unavailable;
+}
+function openWebpLibrary(){
+  webpSelectionRefs=[];webpLocalFiles=[];
+  openMediaLibrary('webp');
+}
+function webpSelectionName(key){
+  if(key.startsWith('asset:'))return sourceAssetItems.find(item=>item.id===key.slice(6))?.name||'Saved Asset';
+  if(key.startsWith('gallery:'))return key.slice(8);
+  return 'Image';
+}
+function updateWebpFileSummary(){
+  const names=[...webpSelectionRefs.map(webpSelectionName),...webpLocalFiles.map(file=>file.name)];
+  $('webp-file-summary').textContent=names.length
+    ?names.length+' selected · '+names.slice(0,4).join(', ')+(names.length>4?' and '+(names.length-4)+' more':'')
+    :'No images selected.';
+}
+async function openWebpConverter(options={}){
+  const sessionId=invalidateWebpSession();
+  webpSelectionRefs=Array.isArray(options.selection)?options.selection.slice():[];
+  webpLocalFiles=Array.isArray(options.files)?options.files.slice():[];
+  webpReturnToLibrary=options.returnToLibrary===true;
+  $('webp-result-list').replaceChildren();$('webp-convert-status').textContent='';
+  $('webp-mode').value='auto';$('webp-quality').value='90';$('webp-quality').disabled=false;
+  $('webp-force').checked=false;
+  $('webp-mode').disabled=false;$('webp-force').disabled=false;$('webp-change-selection').disabled=false;
+  clearWebpDownload();updateWebpFileSummary();
+  $('webp-install-note').hidden=true;$('mini-app-webp-status').hidden=true;
+  $('webp-convert').disabled=false;
+  $('webp-converter-back').textContent=webpReturnToLibrary?'← Back to media library':'← Back';
+  openStudioModal($('webp-converter-modal'),$('webp-converter-close'));
+  try{
+    const status=await api('/api/tools/webp/status');
+    if(sessionId!==webpSessionId||!$('webp-converter-modal').open)return;
+    setWebpInstallNote(status);
+    if(options.autoRun&&status.available===true)await runWebpConversion(sessionId);
+  }catch(error){
+    if(sessionId===webpSessionId&&$('webp-converter-modal').open)
+      $('webp-convert-status').textContent=error.message||'Could not check the WebP converter.';
+  }
+}
+function closeWebpConverter(){
+  invalidateWebpSession();
+  closeStudioModal($('webp-converter-modal'));
+}
+$('webp-converter-close').addEventListener('click',closeWebpConverter);
+$('webp-converter-back').addEventListener('click',()=>{
+  const returnToLibrary=webpReturnToLibrary;
+  closeWebpConverter();
+  if(returnToLibrary)openMediaLibrary('webp',false,true);
+});
+$('webp-change-selection').addEventListener('click',()=>{
+  mediaLibrarySelection.clear();
+  webpSelectionRefs.forEach(key=>mediaLibrarySelection.add(key));
+  mediaDeviceFiles=webpLocalFiles.slice();
+  mediaDeviceFiles.forEach((_file,index)=>mediaLibrarySelection.add('device:'+index));
+  closeWebpConverter();
+  openMediaLibrary('webp',false,true);
+});
+$('webp-converter-modal').addEventListener('click',event=>{
+  if(event.target===$('webp-converter-modal'))closeWebpConverter();
+});
+$('webp-converter-modal').addEventListener('close',()=>{
+  invalidateWebpSession();
+  clearWebpDownload();
+  $('webp-result-list').replaceChildren();
+  $('webp-convert-status').textContent='';
+});
+$('webp-mode').addEventListener('change',()=>{
+  $('webp-quality').disabled=$('webp-mode').value==='lossless';
+});
+function decodeWebpReport(value){
+  const binary=atob(value),bytes=Uint8Array.from(binary,char=>char.charCodeAt(0));
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+async function webpResponseBlob(response,requestId,sessionId){
+  const total=Number(response.headers.get('Content-Length'))||0;
+  if(!response.body?.getReader)return response.blob();
+  const reader=response.body.getReader(),chunks=[];
+  let loaded=0;
+  try{
+    while(true){
+      const {done,value}=await reader.read();
+      if(done)break;
+      chunks.push(value);loaded+=value.byteLength;
+      if(sessionId!==webpSessionId||requestId!==webpRequestId)throw new DOMException('Superseded WebP request','AbortError');
+      updateWebpTransferProgress(loaded,total);
+    }
+  }finally{
+    reader.releaseLock();
+  }
+  return new Blob(chunks,{type:response.headers.get('Content-Type')||'application/octet-stream'});
+}
+function showWebpReport(report){
+  const host=$('webp-result-list');host.replaceChildren();
+  const converted=Number(report.converted_count||0),skipped=Number(report.skipped_count||0),errors=Number(report.error_count||0);
+  $('webp-convert-status').textContent=converted+' converted · '+skipped+' skipped · '+errors+' error'+(errors===1?'':'s');
+  for(const item of report.results||[]){
+    const row=document.createElement('div');row.className='webp-result-row';
+    const title=document.createElement('strong');title.textContent=item.source_name||'Image';
+    const detail=document.createElement('small');
+    if(item.status==='converted'){
+      detail.textContent=formatBytes(item.source_bytes)+' → '+formatBytes(item.output_bytes)+' · '+item.mode+' · '+(item.savings_percent>=0?item.savings_percent.toFixed(1)+'% smaller':Math.abs(item.savings_percent).toFixed(1)+'% larger');
+    }else{
+      detail.textContent=(item.status==='error'?'Error: ':'Skipped: ')+(item.reason||'No output was written.');
+    }
+    row.append(title,detail);host.appendChild(row);
+  }
+}
+async function runWebpConversion(sessionId=webpSessionId){
+  if(sessionId!==webpSessionId||!$('webp-converter-modal').open)return;
+  webpAbortController?.abort();
+  webpAbortController=null;
+  const requestId=++webpRequestId;
+  const button=$('webp-convert');
+  const localFiles=webpLocalFiles.slice();
+  const selectionRefs=webpSelectionRefs.slice();
+  const assetIds=selectionRefs.filter(key=>key.startsWith('asset:')).map(key=>key.slice(6));
+  const galleryNames=selectionRefs.filter(key=>key.startsWith('gallery:')).map(key=>key.slice(8));
+  const count=localFiles.length+assetIds.length+galleryNames.length;
+  const localBytes=localFiles.reduce((sum,file)=>sum+file.size,0);
+  const mode=$('webp-mode').value,quality=Number($('webp-quality').value),force=$('webp-force').checked;
+  $('webp-result-list').replaceChildren();clearWebpDownload();hideWebpProgress();
+  $('webp-convert-status').textContent='';
+  if(!count){$('webp-convert-status').textContent='Choose at least one image in the media library.';return;}
+  if(count>20){$('webp-convert-status').textContent='Choose no more than 20 images.';return;}
+  if(localBytes>20*1024*1024){$('webp-convert-status').textContent='Device uploads must total no more than 20 MB.';return;}
+  if(!Number.isInteger(quality)||quality<0||quality>100){$('webp-convert-status').textContent='Quality must be a whole number from 0 to 100.';return;}
+  const controller=new AbortController();
+  webpAbortController=controller;
+  button.disabled=true;$('webp-mode').disabled=true;$('webp-quality').disabled=true;
+  $('webp-force').disabled=true;$('webp-change-selection').disabled=true;
+  showWebpProgress('Converting images…');
+  try{
+    const files=[];
+    for(const file of localFiles){
+      files.push({name:file.name,data:await fileAsDataUrl(file)});
+      if(sessionId!==webpSessionId||requestId!==webpRequestId)return;
+    }
+    const response=await fetch('/api/tools/webp/convert',{
+      method:'POST',cache:'no-store',signal:controller.signal,headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        files,asset_ids:assetIds,gallery_names:galleryNames,quality,
+        mode,force
+      })
+    });
+    if(sessionId!==webpSessionId||requestId!==webpRequestId)return;
+    const contentType=response.headers.get('Content-Type')||'';
+    if(!response.ok){
+      const error=await response.json().catch(()=>({}));
+      throw new Error(error.error||'Conversion failed (HTTP '+response.status+').');
+    }
+    let report;
+    const encodedReport=response.headers.get('X-Studio-WebP-Report');
+    if(encodedReport)report=decodeWebpReport(encodedReport);
+    else if(contentType.includes('application/json'))report=await response.json();
+    else throw new Error('The Studio returned an unreadable conversion result.');
+    if(sessionId!==webpSessionId||requestId!==webpRequestId)return;
+    showWebpReport(report);
+    if(contentType.includes('image/webp')||contentType.includes('application/zip')){
+      const singleWebp=contentType.includes('image/webp');
+      const successful=report.results?.filter(item=>item.status==='converted')||[];
+      if(singleWebp&&(successful.length!==1||report.results?.length!==1))
+        throw new Error('The Studio returned a WebP file that does not match this conversion report.');
+      showWebpProgress('Preparing download…');
+      const blob=await webpResponseBlob(response,requestId,sessionId);
+      if(sessionId!==webpSessionId||requestId!==webpRequestId)return;
+      if(singleWebp&&(!blob.type.includes('image/webp')||blob.size<12))
+        throw new Error('The Studio response was not a valid WebP download.');
+      webpDownloadUrl=URL.createObjectURL(blob);
+      const link=$('webp-download');
+      link.href=webpDownloadUrl;
+      link.download=singleWebp&&report.results?.length===1&&report.results[0].output_name
+        ?report.results[0].output_name
+        :'webp-conversions.zip';
+      link.textContent=singleWebp?'Download WebP':'Download converted images (ZIP)';
+      link.hidden=false;
+    }
+  }catch(error){
+    if(error.name!=='AbortError'&&sessionId===webpSessionId&&requestId===webpRequestId)
+      $('webp-convert-status').textContent=error.message||'Could not convert these images.';
+  }finally{
+    if(sessionId===webpSessionId&&requestId===webpRequestId){
+      hideWebpProgress();
+      button.disabled=!$('webp-install-note').hidden;
+      $('webp-mode').disabled=false;
+      $('webp-quality').disabled=$('webp-mode').value==='lossless';
+      $('webp-force').disabled=false;
+      $('webp-change-selection').disabled=false;
+      webpAbortController=null;
+    }
+  }
+}
+$('webp-convert').addEventListener('click',runWebpConversion);
 async function openPromptVault(){
   $('prompt-vault-name').value='';
   $('prompt-vault-text').value=$('prompt').value.trim();
@@ -6735,7 +7462,7 @@ function applyNsfwFilter(filter){
   $('gallery-nsfw-filter').value=filter;
   saveGalleryPrefs();
   renderGalleryCards();
-  if($('gallery-image-modal').open)renderGalleryImagePicker();
+  if($('assets-modal').open)renderAssetsLibrary();
 }
 function galleryThumbnailUrl(name,isNsfw){
   const url='/thumbnails/'+encodeURIComponent(name);
@@ -6871,6 +7598,7 @@ async function completeNsfwUnlock(){
   nsfwUnlocked=true;
   renderNsfwAccess();
   await loadGallery();
+  if($('assets-modal').open)renderAssetsLibrary();
 }
 async function openNsfwUnlock(){
   if(!nsfwConfigured){
@@ -6900,6 +7628,7 @@ $('gallery-nsfw-lock').addEventListener('click',async()=>{
   $('compare-grid').replaceChildren();
   if($('nsfw-unlock-modal').open)closeStudioModal($('nsfw-unlock-modal'));
   await loadGallery();
+  if($('assets-modal').open)renderAssetsLibrary();
 });
 async function lockScreen(){
   if(screenLocked||$('screen-lock-dialog').open)return;
@@ -6923,6 +7652,7 @@ async function lockScreen(){
       nsfwUnlocked=false;
       renderNsfwAccess();
       await loadGallery();
+      if($('assets-modal').open)renderAssetsLibrary();
       $('screen-lock-password').focus();
     }else{
       $('screen-lock-message').textContent='No NSFW password is configured. This screen only hides the studio interface; anyone can exit the lock.';
@@ -7145,6 +7875,7 @@ $('source-preview-modal').addEventListener('click',event=>{
   $('lb-download').hidden=concealedNsfw;
   $('lb-edit-open').hidden=concealedNsfw||!models.some(m=>m.image&&m.available);
   $('lb-settings').hidden=concealedNsfw;
+  $('lb-webp').hidden=concealedNsfw;
   const sources=Array.isArray(meta.source_images)?meta.source_images:[];
   const sourceNames=Array.isArray(meta.source_image_names)?meta.source_image_names:[];
   const sourceAssets=Array.isArray(meta.source_assets)?meta.source_assets:[];
@@ -7323,6 +8054,14 @@ $('lb-actions-open').addEventListener('click',event=>{
 });
 $('lb-actions-modal').addEventListener('click',event=>{
   if(event.target===$('lb-actions-modal'))closeStudioModal($('lb-actions-modal'));
+});
+$('lb-webp').addEventListener('click',()=>{
+  const item=galleryItems[lbIndex];
+  if(!item)return;
+  closeStudioModal($('lb-actions-modal'));
+  void openWebpConverter({
+    selection:['gallery:'+item.name],files:[],autoRun:true,returnToLibrary:false,
+  });
 });
 $('lb-settings').addEventListener('click',()=>{const it=galleryItems[lbIndex];if(it){useMeta(it.meta||{},it.name);closeLightbox();setGenerationExpanded(true,true);}});
 $('lb-favorite').addEventListener('click',()=>saveCurrentImageOrganization({
